@@ -95,7 +95,7 @@ fn dirs_home() -> String {
 }
 
 /// A flag/env value, else the `.env` value, parsed.
-fn pick<T: std::str::FromStr>(flag: Option<T>, file: &EnvFile, key: &str) -> Result<Option<T>>
+pub fn pick<T: std::str::FromStr>(flag: Option<T>, file: &EnvFile, key: &str) -> Result<Option<T>>
 where
     T::Err: std::fmt::Display,
 {
@@ -107,7 +107,7 @@ where
         Some(raw) => raw
             .parse()
             .map(Some)
-            .map_err(|e| UsageError::new(format!("{key}={raw:?}: {e}")).into()),
+            .map_err(|_| UsageError::new(format!("invalid value for {key}")).into()),
     }
 }
 
@@ -124,14 +124,14 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
     .or(pick(None::<String>, file, "AVAILABILITY_DOMAIN")?)
     .or_else(|| std::env::var("AVAILABILITY_DOMAIN").ok());
     let subnet_id = pick(args.subnet_id.clone(), file, "SUBNET_ID")?;
-    let assign_public_ip = pick(args.assign_public_ip, file, "ASSIGN_PUBLIC_IP")?.unwrap_or(true);
+    let assign_public_ip = pick(args.assign_public_ip, file, "ASSIGN_PUBLIC_IP")?.unwrap_or(false);
     let image_id = pick(args.image_id.clone(), file, "IMAGE_ID")?;
     let ssh_key_file = pick(args.ssh_key_file.clone(), file, "SSH_KEY_FILE")?;
-    let ocpus = pick(args.ocpus, file, "OCPUS")?;
-    let memory_gb = pick(args.memory_gb, file, "MEMORY_GB")?;
+    let ocpus: f32 = pick(args.ocpus, file, "OCPUS")?.unwrap_or(1.0);
+    let memory_gb: f32 = pick(args.memory_gb, file, "MEMORY_GB")?.unwrap_or(6.0);
     let display_name =
         pick(args.display_name.clone(), file, "DISPLAY_NAME")?.unwrap_or("arm-free-1".into());
-    let boot_volume_gb = pick(args.boot_volume_gb, file, "BOOT_VOLUME_GB")?;
+    let boot_volume_gb = pick(args.boot_volume_gb, file, "BOOT_VOLUME_GB")?.unwrap_or(50);
     let interval = pick(args.retry_interval, file, "RETRY_INTERVAL")?.unwrap_or(DEFAULT_INTERVAL);
     let max_attempts = pick(args.max_attempts, file, "MAX_ATTEMPTS")?;
 
@@ -150,8 +150,6 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
         ("SUBNET_ID", subnet_id.is_some()),
         ("IMAGE_ID", image_id.is_some()),
         ("SSH_KEY_FILE", ssh_key_file.is_some()),
-        ("OCPUS", ocpus.is_some()),
-        ("MEMORY_GB", memory_gb.is_some()),
     ] {
         if !set {
             missing.push(name);
@@ -166,18 +164,17 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
         )));
     }
 
-    let ocpus = ocpus.unwrap_or_default();
-    let memory_gb = memory_gb.unwrap_or_default();
     if !ocpus.is_finite() || ocpus <= 0.0 || !memory_gb.is_finite() || memory_gb <= 0.0 {
-        bail!(UsageError::new("OCPUS and MEMORY_GB must be positive, finite numbers"));
-    }
-    if boot_volume_gb == Some(0) {
-        bail!(UsageError::new("BOOT_VOLUME_GB must be positive"));
-    }
-    if !args.allow_paid && (ocpus > 2.0 || memory_gb > 12.0 || boot_volume_gb.is_some_and(|gb| gb > 200)) {
         bail!(UsageError::new(
-            "requested size exceeds Always Free limits (2 OCPUs, 12 GB RAM, 200 GB storage). \
-             Pass --allow-paid to permit this launch."
+            "OCPUS and MEMORY_GB must be positive, finite numbers"
+        ));
+    }
+    if args.allow_paid {
+        bail!(UsageError::new("paid provisioning is disabled"));
+    }
+    if boot_volume_gb < 50 || interval == 0 || max_attempts == Some(0) {
+        bail!(UsageError::new(
+            "BOOT_VOLUME_GB must be at least 50 and retry limits must be positive"
         ));
     }
 
@@ -189,7 +186,7 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
             availability_domain: String::new(),
             compartment_id: compartment_id.unwrap_or_default(),
             display_name,
-            shape: A1_FLEX.to_owned(),
+            shape: pick(None, file, "SHAPE")?.unwrap_or_else(|| A1_FLEX.to_owned()),
             shape_config: ShapeConfig {
                 ocpus,
                 memory_in_gbs: memory_gb,
@@ -197,7 +194,7 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
             source_details: SourceDetails {
                 source_type: "image".to_owned(),
                 image_id: image_id.unwrap_or_default(),
-                boot_volume_size_in_gbs: boot_volume_gb,
+                boot_volume_size_in_gbs: Some(boot_volume_gb),
             },
             create_vnic_details: VnicDetails {
                 subnet_id: subnet_id.unwrap_or_default(),
@@ -207,7 +204,7 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
         },
         availability_domains,
         interval: Duration::from_secs(interval),
-        max_attempts,
+        max_attempts: Some(max_attempts.unwrap_or(2016)),
     })
 }
 
@@ -215,7 +212,16 @@ pub fn plan(args: &LaunchArgs, file: &EnvFile) -> Result<Plan> {
 fn read_public_key(path: &Path) -> Result<String> {
     let key = std::fs::read_to_string(path)
         .map_err(|e| UsageError::new(format!("SSH public key {}: {e}", path.display())))?;
-    if key.contains("PRIVATE KEY") {
+    let valid = key.lines().all(|line| {
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or_default();
+        (matches!(kind, "ssh-ed25519" | "ssh-rsa") || kind.starts_with("ecdsa-sha2-"))
+            && parts.next().is_some_and(|b64| {
+                b64.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            })
+    });
+    if key.trim().is_empty() || !valid || key.contains("PRIVATE KEY") {
         bail!(UsageError::new(format!(
             "{} is a private key; SSH_KEY_FILE must be the .pub file",
             path.display()
@@ -282,13 +288,16 @@ MEMORY_GB=12
         assert_eq!(plan.availability_domains, ["Abcd:EU-AMSTERDAM-1-AD-1"]);
         assert_eq!(plan.details.shape_config.ocpus, 2.0);
         assert_eq!(plan.details.display_name, "arm-free-1");
-        assert!(plan.details.create_vnic_details.assign_public_ip);
+        assert!(!plan.details.create_vnic_details.assign_public_ip);
         assert_eq!(
             plan.details.metadata["ssh_authorized_keys"],
             "ssh-ed25519 AAAA test"
         );
         assert_eq!(plan.interval, Duration::from_secs(300));
-        assert_eq!(plan.details.source_details.boot_volume_size_in_gbs, None);
+        assert_eq!(
+            plan.details.source_details.boot_volume_size_in_gbs,
+            Some(50)
+        );
     }
 
     #[test]
@@ -298,12 +307,11 @@ MEMORY_GB=12
         file.insert("AVAILABILITY_DOMAINS".into(), "AD-1, AD-2,".into());
         file.insert("BOOT_VOLUME_GB".into(), "100".into());
         let args = LaunchArgs {
-            ocpus: Some(4.0),
-            allow_paid: true,
+            ocpus: Some(1.0),
             ..LaunchArgs::default()
         };
         let plan = plan(&args, &file).unwrap();
-        assert_eq!(plan.details.shape_config.ocpus, 4.0);
+        assert_eq!(plan.details.shape_config.ocpus, 1.0);
         assert_eq!(plan.availability_domains, ["AD-1", "AD-2"]);
         assert_eq!(
             plan.details.source_details.boot_volume_size_in_gbs,
@@ -312,13 +320,17 @@ MEMORY_GB=12
     }
 
     #[test]
-    fn requires_paid_opt_in_for_oversized_launches() {
+    fn oversized_launches_fail_the_cost_guard() {
         let dir = tempfile::tempdir().unwrap();
-        for (key, value) in [("OCPUS", "3"), ("MEMORY_GB", "13"), ("BOOT_VOLUME_GB", "201")] {
+        for (key, value) in [
+            ("OCPUS", "3"),
+            ("MEMORY_GB", "13"),
+            ("BOOT_VOLUME_GB", "201"),
+        ] {
             let mut file = env_with_key(dir.path());
             file.insert(key.into(), value.into());
-            let err = plan(&LaunchArgs::default(), &file).unwrap_err();
-            assert!(err.to_string().contains("--allow-paid"), "{key}: {err}");
+            let p = plan(&LaunchArgs::default(), &file).unwrap();
+            assert!(crate::guard::validate_request(&p, 1).is_err(), "{key}");
         }
     }
 
@@ -335,7 +347,7 @@ MEMORY_GB=12
     fn reports_all_missing_settings() {
         let err = plan(&LaunchArgs::default(), &EnvFile::new()).unwrap_err();
         let msg = err.to_string();
-        for key in ["COMPARTMENT_ID", "SUBNET_ID", "IMAGE_ID", "OCPUS"] {
+        for key in ["COMPARTMENT_ID", "SUBNET_ID", "IMAGE_ID", "SSH_KEY_FILE"] {
             assert!(msg.contains(key), "{msg}");
         }
     }

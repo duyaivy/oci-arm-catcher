@@ -44,3 +44,4 @@ oci-arm-catcher-errors.log
 
 # Rust build output
 target/
+__pycache__/

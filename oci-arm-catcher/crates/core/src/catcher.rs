@@ -2,8 +2,8 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::Client;
 use crate::api::{Api as _, Instance, LaunchDetails};
-use oci_request_signer::Client;
 use oci_request_signer::{Error, Result};
 
 const RETRY_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -25,16 +25,41 @@ pub enum RetryReason {
 ///
 /// The status code does the work: 4xx means the request itself is wrong (bad OCID, auth,
 /// `LimitExceeded`) and will be just as wrong next time, while 5xx, 429 and network errors are
-/// OCI's side and pass. The one exception is a capacity message on a 4xx, which OCI has used.
+/// OCI's side and pass. Only the documented capacity response is treated as a rejection.
 pub fn classify(error: &Error) -> Option<RetryReason> {
     match error {
         Error::Transport(_) => Some(RetryReason::Network),
         Error::Api(api) => {
             let message = api.message.to_ascii_lowercase();
-            if message.contains("out of host capacity") || message.contains("out of capacity") {
-                Some(RetryReason::OutOfCapacity)
+            if matches!(api.status, 401 | 403)
+                || matches!(
+                    api.code.as_str(),
+                    "LimitExceeded"
+                        | "QuotaExceeded"
+                        | "InvalidatedRetryToken"
+                        | "NotAuthenticated"
+                        | "NotAuthorized"
+                        | "NotAuthorizedOrNotFound"
+                        | "TenantSuspended"
+                        | "AccountDisabled"
+                )
+            {
+                None
             } else if api.status == 429 {
                 Some(RetryReason::Throttled)
+            } else if api.status == 500
+                && api.code == "InternalError"
+                && ["out of host capacity", "out of capacity"]
+                    .iter()
+                    .any(|prefix| {
+                        message.trim() == *prefix
+                            || message
+                                .trim()
+                                .strip_prefix(*prefix)
+                                .is_some_and(|suffix| suffix.starts_with(['.', ':']))
+                    })
+            {
+                Some(RetryReason::OutOfCapacity)
             } else if api.status >= 500 {
                 Some(RetryReason::ServerError)
             } else {
@@ -101,7 +126,8 @@ pub trait Environment {
     fn new_token(&mut self) -> String;
 }
 
-/// Launch until it works, a fatal error comes back, or `max_attempts` runs out.
+/// In-memory retry helper for callers that manage their own authorization and recovery.
+/// The executable uses its persistent hunt instead.
 pub fn run(launcher: &impl Launcher, plan: &Plan, env: &mut impl Environment) -> Result<Instance> {
     assert!(
         !plan.availability_domains.is_empty(),
@@ -113,6 +139,7 @@ pub fn run(launcher: &impl Launcher, plan: &Plan, env: &mut impl Environment) ->
     let mut token_started = SystemTime::now();
     let mut launch_uncertain = false;
     let mut attempt = 0;
+    let mut consecutive_429 = 0;
 
     loop {
         attempt += 1;
@@ -135,13 +162,30 @@ pub fn run(launcher: &impl Launcher, plan: &Plan, env: &mut impl Environment) ->
             return Err(error);
         }
 
+        let retry_after = match &error {
+            Error::Api(api) => api.retry_after.unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        let wait = if reason == RetryReason::Throttled {
+            consecutive_429 += 1;
+            let Some(delay) =
+                throttle_delay(consecutive_429, retry_after, plan.interval, random_jitter())
+            else {
+                return Err(error);
+            };
+            delay
+        } else {
+            consecutive_429 = 0;
+            plan.interval.max(retry_after)
+        };
+
         // A server or network error may come after OCI accepted the launch.
         launch_uncertain |= matches!(reason, RetryReason::Network | RetryReason::ServerError);
         if launch_uncertain
             && token_started
                 .elapsed()
                 .unwrap_or(Duration::MAX)
-                .saturating_add(plan.interval)
+                .saturating_add(wait)
                 >= RETRY_TOKEN_TTL
         {
             return Err(expired_retry_token(&error));
@@ -150,9 +194,9 @@ pub fn run(launcher: &impl Launcher, plan: &Plan, env: &mut impl Environment) ->
         env.event(Event::Retrying {
             error: &error,
             reason,
-            wait: plan.interval,
+            wait,
         });
-        env.sleep(plan.interval);
+        env.sleep(wait);
         if launch_uncertain {
             if token_started.elapsed().unwrap_or(Duration::MAX) >= RETRY_TOKEN_TTL {
                 return Err(expired_retry_token(&error));
@@ -169,6 +213,32 @@ fn expired_retry_token(error: &Error) -> Error {
     Error::Transport(format!(
         "cannot retry before the retry token expires: check OCI for an existing instance before restarting ({error})"
     ))
+}
+
+/// A whole-second throttle hold. Positive jitter never reduces the documented minimum.
+pub fn throttle_delay(
+    count: u32,
+    retry_after: Duration,
+    interval: Duration,
+    jitter: u64,
+) -> Option<Duration> {
+    match count {
+        1..=4 => {
+            let base = 900 << (count - 1);
+            Some(
+                Duration::from_secs(base + jitter % (base / 10 + 1))
+                    .max(retry_after)
+                    .max(interval),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Random input for a throttling delay.
+pub fn random_jitter() -> u64 {
+    let token = random_token();
+    u64::from_str_radix(&token[..16], 16).unwrap_or_default()
 }
 
 /// A random `opc-retry-token`.
@@ -284,7 +354,7 @@ mod tests {
         assert_eq!(classify(&capacity()), Some(RetryReason::OutOfCapacity));
         assert_eq!(
             classify(&api(400, "InvalidParameter", "Out of capacity for shape")),
-            Some(RetryReason::OutOfCapacity)
+            None
         );
         assert_eq!(
             classify(&api(429, "TooManyRequests", "slow down")),
@@ -306,6 +376,28 @@ mod tests {
         ] {
             assert_eq!(classify(&fatal), None, "{fatal}");
         }
+    }
+
+    #[test]
+    fn rate_limit_uses_exponential_base_and_never_shortens_retry_after() {
+        let interval = Duration::from_secs(300);
+        for (attempt, minimum) in [(1, 900), (2, 1800), (3, 3600), (4, 7200)] {
+            assert_eq!(
+                throttle_delay(attempt, Duration::ZERO, interval, 0),
+                Some(Duration::from_secs(minimum))
+            );
+            assert_eq!(
+                throttle_delay(attempt, Duration::ZERO, interval, 1),
+                Some(Duration::from_secs(minimum + 1))
+            );
+        }
+        let oracle = Duration::from_secs(16000);
+        assert_eq!(throttle_delay(4, oracle, interval, 1), Some(oracle));
+        assert_eq!(throttle_delay(5, Duration::ZERO, interval, 1), None);
+        assert_eq!(
+            classify(&api(403, "NotAuthorized", "Out of host capacity")),
+            None
+        );
     }
 
     #[test]

@@ -11,7 +11,5 @@ pub mod client;
 
 pub use api::{A1_FLEX, Api, Instance, LaunchDetails};
 pub use catcher::{Environment, Event, Plan, RetryReason};
-pub use client::connect;
-pub use oci_request_signer::{
-    ApiError, Client, DEFAULT_PROFILE, Error, Profile, Result, expand_home,
-};
+pub use client::{Client, connect};
+pub use oci_request_signer::{ApiError, DEFAULT_PROFILE, Error, Profile, Result, expand_home};

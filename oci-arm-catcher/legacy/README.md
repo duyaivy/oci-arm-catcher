@@ -1,5 +1,7 @@
 # oci-arm-catcher — classic scripts (legacy)
 
+For the reviewed deployment, use the [Rust systemd runbook](../deploy/README.md). The scripts below retain their upstream retry and launch behavior.
+
 These are the original bash and PowerShell versions of oci-arm-catcher. They
 still work, but the **[Rust binary](../README.md)** replaces them: one file, no
 OCI CLI, no Python, same `.env`. New features land there; the scripts only get

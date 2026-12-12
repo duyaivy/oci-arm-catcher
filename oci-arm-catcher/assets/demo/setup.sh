@@ -10,13 +10,15 @@ DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$DEMO_DIR/../.." && pwd)"
 WORK="$(mktemp -d)"
 
+umask 077
+cp "$DEMO_DIR/test-key-pkcs8.pem" "$WORK/api.pem"
 cat > "$WORK/oci-config" <<EOF
 [DEFAULT]
 user=ocid1.user.oc1..aaaademo
 fingerprint=12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0
 tenancy=ocid1.tenancy.oc1..aaaademotenancy
 region=us-ashburn-1
-key_file=$DEMO_DIR/test-key-pkcs8.pem
+key_file=$WORK/api.pem
 EOF
 mkdir -p "$WORK/.ssh"
 echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAADEMO demo@laptop" > "$WORK/.ssh/id_ed25519.pub"
@@ -24,11 +26,13 @@ echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAADEMO demo@laptop" > "$WORK/.ssh/id_ed2
 cat > "$WORK/.env" <<EOF
 COMPARTMENT_ID="ocid1.tenancy.oc1..aaaademotenancy"
 AVAILABILITY_DOMAINS="Abcd:US-ASHBURN-AD-1,Abcd:US-ASHBURN-AD-2,Abcd:US-ASHBURN-AD-3"
-SUBNET_ID="ocid1.subnet.oc1.us-ashburn-1.aaaademopublicsubnet"
+SUBNET_ID="ocid1.subnet.oc1.us-ashburn-1.aaaademoprivatesubnet"
 IMAGE_ID="ocid1.image.oc1.us-ashburn-1.aaaademoubuntu2404arm"
 SSH_KEY_FILE="$WORK/.ssh/id_ed25519.pub"
-OCPUS=2
-MEMORY_GB=12
+REGION=us-ashburn-1
+STATE_DIR="$WORK/state"
+OCPUS=1
+MEMORY_GB=6
 RETRY_INTERVAL=5
 EOF
 

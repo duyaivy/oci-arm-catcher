@@ -1,0 +1,21 @@
+[Unit]
+Description=Deliver queued OCI ARM Catcher Discord events
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=oci-arm-catcher
+Group=oci-arm-catcher
+ExecStart=/usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env notify
+LoadCredential=mcp-token:/etc/oci-arm-catcher/mcp-token
+StateDirectory=oci-arm-catcher
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=3min
+LogNamespace=oci-arm-catcher
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

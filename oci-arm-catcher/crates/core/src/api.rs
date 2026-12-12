@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Client;
 use oci_request_signer::Result;
-use oci_request_signer::{Client, encode};
+use oci_request_signer::encode;
 
 /// The Always Free Ampere shape.
 pub const A1_FLEX: &str = "VM.Standard.A1.Flex";
@@ -159,7 +160,7 @@ impl Api for Client {
     }
 
     fn availability_domains(&self) -> Result<Vec<AvailabilityDomain>> {
-        self.get(
+        self.list(
             "identity",
             &format!(
                 "{API}/availabilityDomains?compartmentId={}",
@@ -194,11 +195,11 @@ impl Api for Client {
     }
 
     fn a1_images(&self, compartment_id: &str, operating_system: &str) -> Result<Vec<Image>> {
-        self.get(
+        self.list(
             "iaas",
             &format!(
                 "{API}/images?compartmentId={}&operatingSystem={}&shape={A1_FLEX}\
-                 &sortBy=TIMECREATED&sortOrder=DESC&limit=20",
+                 &sortBy=TIMECREATED&sortOrder=DESC&limit=100",
                 encode(compartment_id),
                 encode(operating_system)
             ),

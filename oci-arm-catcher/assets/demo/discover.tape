@@ -19,5 +19,5 @@ Sleep 1.5s
 Show
 
 Sleep 500ms
-Type "oci-arm-catcher discover" Sleep 300ms Enter
+Type "oci-arm-catcher discover --private" Sleep 300ms Enter
 Sleep 4s

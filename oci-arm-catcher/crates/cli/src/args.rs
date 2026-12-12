@@ -30,6 +30,12 @@ pub enum Command {
     Run(LaunchArgs),
     /// Check that your OCI config and API key work (read-only).
     Check,
+    /// Perform a read-only provisioning preflight.
+    DryRun(LaunchArgs),
+    /// Discover and verify Discord Notify MCP, without sending a message.
+    CheckNotify,
+    /// Drain pending notifications without accessing OCI.
+    Notify,
     /// Print the OCIDs you need, as lines ready to paste into .env (read-only).
     Discover(DiscoverArgs),
 }
@@ -104,7 +110,7 @@ pub struct LaunchArgs {
     #[arg(long, env = "SUBNET_ID", value_name = "OCID")]
     pub subnet_id: Option<String>,
 
-    /// Assign a public IPv4 address [default: true].
+    /// Assign a public IPv4 address [default: false].
     #[arg(long, env = "ASSIGN_PUBLIC_IP", value_name = "true|false")]
     pub assign_public_ip: Option<bool>,
 
@@ -136,12 +142,12 @@ pub struct LaunchArgs {
     #[arg(long, env = "RETRY_INTERVAL", value_name = "SECONDS")]
     pub retry_interval: Option<u64>,
 
-    /// Give up after this many attempts [default: never].
+    /// Give up after this many attempts [default: 2016].
     #[arg(long, env = "MAX_ATTEMPTS", value_name = "N")]
     pub max_attempts: Option<u64>,
 
-    /// Allow requests outside Always Free size limits or the tenancy's home region.
-    #[arg(long)]
+    /// Obsolete option. Paid provisioning is disabled.
+    #[arg(long, hide = true)]
     pub allow_paid: bool,
 }
 

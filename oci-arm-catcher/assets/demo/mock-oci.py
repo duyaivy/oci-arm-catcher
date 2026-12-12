@@ -1,72 +1,144 @@
 #!/usr/bin/env python3
-"""A tiny stand-in for the OCI API, for recording the demo GIFs.
-
-Answers the calls oci-arm-catcher makes. LaunchInstance fails with
-"Out of host capacity" MOCK_FAILS times (default 2), then succeeds.
-It does not check signatures. Not for anything but demos.
-
-    python3 assets/demo/mock-oci.py 8799
-"""
-
+"""Loopback demo and integration-test server. Uses no Oracle credentials."""
 import json
 import os
+import socket
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 FAILS = int(os.environ.get("MOCK_FAILS", "2"))
+MODE = os.environ.get("MOCK_MODE", "capacity")
 REGION = "us-ashburn-1"
 HOME_REGION = os.environ.get("MOCK_HOME_REGION", REGION)
 ADS = [f"Abcd:US-ASHBURN-AD-{n}" for n in (1, 2, 3)]
+IMAGE = f"ocid1.image.oc1.{REGION}.aaaademoubuntu2404arm"
+SUBNET = f"ocid1.subnet.oc1.{REGION}.aaaademoprivatesubnet"
+INSTANCE = f"ocid1.instance.oc1.{REGION}.aaaaarmfree"
+BOOT = f"ocid1.bootvolume.oc1.{REGION}.boot"
+VNIC = f"ocid1.vnic.oc1.{REGION}.vnic"
+NAME = "Canonical-Ubuntu-24.04-aarch64-2026.10.01-0"
 attempts = 0
+instance = None
+
+
+def record(entry):
+    if filename := os.environ.get("MOCK_TRACE"):
+        with open(filename, "a", encoding="utf-8") as trace:
+            trace.write(json.dumps(entry) + "\n")
+
+
+def created(token="", details=None):
+    details = details or {}
+    return {
+        "id": INSTANCE,
+        "displayName": details.get("displayName", "arm-free-1"),
+        "lifecycleState": "RUNNING",
+        "region": REGION,
+        "imageId": IMAGE,
+        "availabilityDomain": details.get("availabilityDomain", ADS[0]),
+        "shape": "VM.Standard.A1.Flex",
+        "shapeConfig": details.get("shapeConfig", {"ocpus": 1, "memoryInGBs": 6}),
+        "timeCreated": "2026-12-12T00:00:00Z",
+        "freeformTags": details.get("freeformTags", {"oci-arm-catcher-request": token}),
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
+    def reply(self, status, body, headers=None):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
-        self.send_header("opc-request-id", "demo")
+        self.send_header("opc-request-id", "mock-request")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except BrokenPipeError:
+            pass
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        record({"method": "GET", "path": self.path})
         if path.endswith("/regionSubscriptions"):
-            self.reply(200, [
-                {"regionName": r, "isHomeRegion": r == HOME_REGION}
-                for r in sorted({REGION, HOME_REGION})
-            ])
+            self.reply(200, [{"regionName": HOME_REGION, "isHomeRegion": True}])
         elif path.endswith("/availabilityDomains"):
             self.reply(200, [{"name": ad} for ad in ADS])
+        elif path.endswith("/subscriptions"):
+            plan = "PAYG" if MODE == "paid" else "FREE_TIER"
+            self.reply(200, {"items": [{"planType": plan, "upgradeState": "PROMO"}]})
+        elif path.endswith("/resourceAvailability"):
+            used = 190 if MODE == "quota" and "/total-storage-gb/" in path else 0
+            self.reply(200, {} if MODE == "unknown" else {"used": used, "available": 200})
         elif path.endswith("/subnets"):
             self.reply(200, [{
-                "id": f"ocid1.subnet.oc1.{REGION}.aaaademopublicsubnet",
-                "displayName": "public-subnet",
-                "cidrBlock": "10.0.0.0/24",
-                "prohibitPublicIpOnVnic": False,
+                "id": SUBNET, "displayName": "private-subnet", "cidrBlock": "10.0.0.0/24",
+                "prohibitPublicIpOnVnic": True,
             }])
+        elif path.endswith(f"/subnets/{SUBNET}"):
+            self.reply(200, {"lifecycleState": "AVAILABLE", "prohibitPublicIpOnVnic": True})
         elif path.endswith("/images"):
-            self.reply(200, [{
-                "id": f"ocid1.image.oc1.{REGION}.aaaademoubuntu2404arm",
-                "displayName": "Canonical-Ubuntu-24.04-aarch64-2026.10.01-0",
-            }])
+            self.reply(200, [{"id": IMAGE, "displayName": NAME}])
+        elif path.endswith(f"/images/{IMAGE}"):
+            self.reply(200, {
+                "id": IMAGE, "displayName": NAME, "lifecycleState": "AVAILABLE",
+                "operatingSystem": "Canonical Ubuntu", "operatingSystemVersion": "24.04",
+                "compartmentId": None, "sizeInMBs": 47694, "listingType": "NONE",
+            })
+        elif path.endswith("/shapes/VM.Standard.A1.Flex"):
+            self.reply(200, {"shape": "VM.Standard.A1.Flex"})
+        elif path.endswith("/instances"):
+            candidates = instance or (created() if MODE == "existing" else None)
+            name = parse_qs(parsed.query).get("displayName", [None])[0]
+            result = [candidates] if candidates and name in (None, candidates["displayName"]) else []
+            self.reply(200, result)
+        elif path.endswith(f"/instances/{INSTANCE}"):
+            self.reply(200, instance or created())
+        elif path.endswith("/bootVolumeAttachments"):
+            self.reply(200, [{"lifecycleState": "ATTACHED", "bootVolumeId": BOOT}])
+        elif path.endswith(f"/bootVolumes/{BOOT}"):
+            self.reply(200, {"sizeInGBs": 50, "vpusPerGB": 10})
+        elif path.endswith("/vnicAttachments"):
+            self.reply(200, [{"lifecycleState": "ATTACHED", "vnicId": VNIC}])
+        elif path.endswith(f"/vnics/{VNIC}"):
+            self.reply(200, {"subnetId": SUBNET, "isPrimary": True, "privateIp": "10.0.0.44"})
         else:
-            self.reply(404, {"code": "NotFound", "message": path})
+            self.reply(404, {"code": "NotFound", "message": "Unexpected mock GET"})
 
     def do_POST(self):
-        global attempts
-        self.rfile.read(int(self.headers.get("content-length", 0)))
+        global attempts, instance
+        details = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
+        token = self.headers.get("opc-retry-token")
+        record({"method": "POST", "path": self.path, "token": token, "details": details})
+        if self.path == "/20200107/usage":
+            self.reply(200, {"items": [{"computedAmount": 1.25, "currency": "USD"}]})
+            return
+        if self.path != "/20160918/instances":
+            self.reply(404, {"code": "NotFound", "message": "Unexpected mock POST"})
+            return
         attempts += 1
-        if attempts <= FAILS:
+        if MODE == "capacity" and attempts <= FAILS:
             self.reply(500, {"code": "InternalError", "message": "Out of host capacity."})
+        elif MODE == "throttle":
+            self.reply(429, {"code": "TooManyRequests", "message": "Slow down"}, {"Retry-After": "1800"})
+        elif MODE in {"401", "403"}:
+            self.reply(int(MODE), {"code": "NotAuthorized", "message": "refused SECRET_IN_BODY"})
+        elif MODE == "server_error" and attempts == 1:
+            self.reply(503, {"code": "ServiceUnavailable", "message": "upstream unavailable"})
+        elif MODE == "network_timeout" and attempts == 1:
+            time.sleep(26)
+            self.reply(503, {"code": "ServiceUnavailable", "message": "upstream unavailable"})
+        elif MODE == "ambiguous" and attempts == 1:
+            instance = created(token, details)
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.connection.close()
         else:
-            self.reply(200, {
-                "id": f"ocid1.instance.oc1.{REGION}.aaaaarmfree",
-                "displayName": "arm-free-1",
-                "lifecycleState": "PROVISIONING",
-                "region": REGION,
-            })
+            instance = created(token, details)
+            self.reply(200, instance)
 
     def log_message(self, *args):
         pass
@@ -74,4 +146,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8799
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        print(server.server_port, flush=True)
+        server.serve_forever()
