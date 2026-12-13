@@ -1,8 +1,14 @@
 # ── Secrets / local config ────────────────────────────────────────────────────
 # Never commit your real config. Only .env.example is tracked.
 .env
+.env.*
 *.env
+*.env.*
 !.env.example
+/oci.config
+.oci/
+mcp-token
+mcp-token.*
 
 # SSH keys / OCI key material
 *.pem
@@ -10,7 +16,6 @@
 id_rsa*
 id_ed25519*
 oci_api_key*
-~/.oci/
 # Throwaway key for the demo recordings; not tied to any account.
 !assets/demo/*.pem
 
@@ -18,6 +23,11 @@ oci_api_key*
 *.log
 logs/
 nohup.out
+/.oci-arm-catcher/
+hunt.json
+notify.json
+hunt.lock
+notify.lock
 
 # ── AI assistant / editor scratch files ──────────────────────────────────────
 .claude/

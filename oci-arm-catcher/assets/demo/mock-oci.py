@@ -21,6 +21,7 @@ VNIC = f"ocid1.vnic.oc1.{REGION}.vnic"
 NAME = "Canonical-Ubuntu-24.04-aarch64-2026.10.01-0"
 attempts = 0
 instance = None
+public_ip = None
 
 
 def record(entry):
@@ -80,7 +81,10 @@ class Handler(BaseHTTPRequestHandler):
                 "prohibitPublicIpOnVnic": True,
             }])
         elif path.endswith(f"/subnets/{SUBNET}"):
-            self.reply(200, {"lifecycleState": "AVAILABLE", "prohibitPublicIpOnVnic": True})
+            subnet = {"lifecycleState": "AVAILABLE", "cidrBlock": "10.0.0.0/24"}
+            if MODE != "unknown_subnet":
+                subnet["prohibitPublicIpOnVnic"] = not MODE.startswith("public")
+            self.reply(200, subnet)
         elif path.endswith("/images"):
             self.reply(200, [{"id": IMAGE, "displayName": NAME}])
         elif path.endswith(f"/images/{IMAGE}"):
@@ -105,12 +109,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/vnicAttachments"):
             self.reply(200, [{"lifecycleState": "ATTACHED", "vnicId": VNIC}])
         elif path.endswith(f"/vnics/{VNIC}"):
-            self.reply(200, {"subnetId": SUBNET, "isPrimary": True, "privateIp": "10.0.0.44"})
+            self.reply(200, {
+                "subnetId": SUBNET, "isPrimary": True, "privateIp": "10.0.0.44",
+                "publicIp": public_ip,
+            })
         else:
             self.reply(404, {"code": "NotFound", "message": "Unexpected mock GET"})
 
     def do_POST(self):
-        global attempts, instance
+        global attempts, instance, public_ip
         details = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
         token = self.headers.get("opc-retry-token")
         record({"method": "POST", "path": self.path, "token": token, "details": details})
@@ -138,6 +145,8 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.close()
         else:
             instance = created(token, details)
+            if details["createVnicDetails"]["assignPublicIp"] and MODE != "public_missing_ip":
+                public_ip = "203.0.113.42"
             self.reply(200, instance)
 
     def log_message(self, *args):

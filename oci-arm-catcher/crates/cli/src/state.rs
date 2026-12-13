@@ -102,7 +102,13 @@ pub fn timestamp(seconds: u64) -> String {
 pub fn directory(file: &EnvFile) -> Result<PathBuf> {
     let base = file
         .get("STATE_DIR")
+        .filter(|path| !path.is_empty())
         .map(|path| oci_arm_catcher_core::expand_home(path))
+        .or_else(|| {
+            std::env::var_os("STATE_DIRECTORY")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| dirs::data_local_dir().map(|path| path.join("oci-arm-catcher")))
         .context("set STATE_DIR to a private persistent directory")?;
     ensure!(base.is_absolute(), "STATE_DIR must be an absolute path");

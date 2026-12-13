@@ -1,5 +1,6 @@
 //! Single-writer provisioner. Every possible submission is recorded before touching OCI.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -103,9 +104,10 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, dry_run: bool) -> Resul
             "info",
             "OCI hunt started",
             format!(
-                "Region {}. Target: {} private Ubuntu ARM instance(s).",
+                "Region {}. Target: {} Ubuntu ARM instance(s). Public IPv4 requested: {}.",
                 client.region(),
-                options.count
+                options.count,
+                plan.details.create_vnic_details.assign_public_ip
             ),
         );
         s
@@ -220,8 +222,8 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             };
             match instance.instance.lifecycle_state.as_deref() {
                 Some("RUNNING") => {
-                    let boot_gb = match running_details(client, &instance, &plan.details) {
-                        Ok(boot_gb) => boot_gb,
+                    let resources = match running_details(client, &instance, &plan.details) {
+                        Ok(resources) => resources,
                         Err(error) => {
                             read_failed(s, path, error, plan.interval.as_secs())?;
                             continue;
@@ -234,7 +236,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
                     s.notice(
                         "completed",
                         "OCI instance RUNNING",
-                        success(client, options, s, &instance, boot_gb, completed),
+                        success(client, options, s, &instance, resources, completed),
                     );
                     if completed {
                         return finish(path, s, "completed");
@@ -599,7 +601,16 @@ fn matches_image(instance: &Observed, details: &LaunchDetails) -> bool {
         == Some(details.source_details.image_id.as_str())
 }
 
-fn running_details(client: &Client, instance: &Observed, d: &LaunchDetails) -> Result<u64> {
+struct RunningResources {
+    boot_gb: u64,
+    public_ip: Option<Ipv4Addr>,
+}
+
+fn running_details(
+    client: &Client,
+    instance: &Observed,
+    d: &LaunchDetails,
+) -> Result<RunningResources> {
     use oci_arm_catcher_core::client::query_value;
     let id = &instance.instance.id;
     let compartment = &d.compartment_id;
@@ -644,16 +655,24 @@ fn running_details(client: &Client, instance: &Observed, d: &LaunchDetails) -> R
         .filter(|id| guard::valid_ocid(id, "vnic"))
         .context("instance VNIC is unavailable")?;
     let vnic: Value = client.get("iaas", &format!("/20160918/vnics/{vnic}"))?;
+    let public_ip = vnic["publicIp"].as_str().and_then(|ip| ip.parse().ok());
     ensure!(
         vnic["subnetId"] == d.create_vnic_details.subnet_id
             && vnic["isPrimary"] == true
             && vnic["privateIp"].as_str().is_some_and(|ip| !ip.is_empty())
-            && vnic["publicIp"].is_null(),
+            && if d.create_vnic_details.assign_public_ip {
+                public_ip.is_some()
+            } else {
+                vnic["publicIp"].is_null()
+            },
         CostRisk(
-            "could not verify the primary VNIC has only a private IP on the configured subnet"
+            "could not verify the primary VNIC matches the configured subnet and public IPv4 setting"
         )
     );
-    Ok(size)
+    Ok(RunningResources {
+        boot_gb: size,
+        public_ip,
+    })
 }
 
 fn success(
@@ -661,11 +680,11 @@ fn success(
     options: &Options,
     s: &State,
     instance: &Observed,
-    boot_gb: u64,
+    resources: RunningResources,
     completed: bool,
 ) -> String {
     format!(
-        "Region: {}. Name: {}. Instance OCID: {}. OCPU: {}. RAM: {} GB. Boot: {boot_gb} GB. OS: Ubuntu {} ARM64. Public IP: none. Attempts: {}. Elapsed: {}s. OCI state: RUNNING. OCI timeCreated: {}. Verified: {}. Hunt: {}.",
+        "Region: {}. Name: {}. Instance OCID: {}. OCPU: {}. RAM: {} GB. Boot: {} GB. OS: Ubuntu {} ARM64. Public IP: {}. Attempts: {}. Elapsed: {}s. OCI state: RUNNING. OCI timeCreated: {}. Verified: {}. Hunt: {}.",
         client.region(),
         instance
             .instance
@@ -675,7 +694,11 @@ fn success(
         instance.instance.id,
         instance.shape_config["ocpus"],
         instance.shape_config["memoryInGBs"],
+        resources.boot_gb,
         options.os_version,
+        resources
+            .public_ip
+            .map_or_else(|| "none".into(), |ip| ip.to_string()),
         s.attempts,
         now().saturating_sub(s.started),
         instance.time_created.as_deref().unwrap_or("unknown"),

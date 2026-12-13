@@ -163,6 +163,69 @@ fn dry_run_and_existing_instance_submit_nothing() {
 }
 
 #[test]
+fn dry_run_checks_public_and_private_subnets_without_submitting() {
+    for (mode, public_ip, passes) in [
+        ("public", true, true),
+        ("public", false, true),
+        ("success", false, true),
+        ("success", true, false),
+        ("unknown_subnet", false, false),
+        ("unknown_subnet", true, false),
+    ] {
+        let f = Fixture::new(mode);
+        f.append(&format!("ASSIGN_PUBLIC_IP={public_ip}\n"));
+        let output = f.run("dry-run");
+        assert_eq!(
+            output.status.success(),
+            passes,
+            "{mode} {public_ip}: {output:?}"
+        );
+        assert!(f.snapshot().is_none());
+        assert!(f.posts().is_empty());
+    }
+}
+
+#[test]
+fn public_subnet_launch_sends_the_requested_ip_flag_and_verifies_the_vnic() {
+    for (mode, public_ip, passes) in [
+        ("public", true, true),
+        ("public", false, true),
+        ("public_missing_ip", true, false),
+    ] {
+        let f = Fixture::new(mode);
+        f.append(&format!("ASSIGN_PUBLIC_IP={public_ip}\n"));
+        let output = f.run("run");
+        assert_eq!(output.status.success(), passes, "{mode}: {output:?}");
+        let posts = f.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0]["details"]["createVnicDetails"]["assignPublicIp"],
+            public_ip
+        );
+        let snapshot = f.snapshot().unwrap();
+        if passes {
+            let expected = if public_ip { "203.0.113.42" } else { "none" };
+            assert_eq!(snapshot["ended"], "completed");
+            assert!(
+                snapshot["notices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|notice| {
+                        notice["summary"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("Public IP: {expected}."))
+                    })
+            );
+        } else {
+            assert_eq!(snapshot["ended"], "cost_risk");
+            assert_eq!(snapshot["ready"], 0);
+        }
+    }
+}
+
+#[test]
 fn auth_and_cost_guard_fail_closed() {
     for code in ["401", "403", "quota", "unknown", "paid"] {
         let f = Fixture::new(code);

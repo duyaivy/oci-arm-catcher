@@ -1,6 +1,7 @@
 //! Streamable HTTP MCP client and an independent persistent notification worker.
 
-use std::io::BufReader;
+use std::ffi::OsStr;
+use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +15,9 @@ use crate::state::{self, State};
 
 const ENDPOINT: &str = "https://github-discord-notify-bot.onrender.com/mcp";
 const VERSION: &str = "2025-11-25";
+const TOKEN_PLACEHOLDER: &str = "TOKEN_CUA_THAY";
+// Discord Notify uses JavaScript numbers for SQLite job IDs.
+const MAX_JOB_ID: u64 = (1 << 53) - 1;
 
 struct Mcp {
     agent: ureq::Agent,
@@ -25,7 +29,7 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn open(file: &EnvFile) -> Result<Self> {
+    fn open(file: &EnvFile, env_path: Option<&Path>) -> Result<Self> {
         let endpoint = std::env::var("MCP_ENDPOINT")
             .ok()
             .or_else(|| file.get("MCP_ENDPOINT").cloned())
@@ -36,28 +40,17 @@ impl Mcp {
         ensure!(
             url.scheme_str() == Some("https")
                 && url.authority().is_some_and(|a| !a.as_str().contains('@'))
-                && url.query().is_none(),
-            "MCP endpoint must use HTTPS without URL credentials or query"
+                && url.query().is_none()
+                && !endpoint.contains('#'),
+            "MCP endpoint must use HTTPS without URL credentials, query or fragment"
         );
-        let bearer = match std::env::var_os("CREDENTIALS_DIRECTORY") {
-            Some(directory) => {
-                let token = std::path::PathBuf::from(directory).join("mcp-token");
-                std::fs::read_to_string(token).context("could not load systemd MCP credential")?
-            }
-            None => {
-                let token = file
-                    .get("MCP_TOKEN_FILE")
-                    .context("set MCP_TOKEN_FILE or load the mcp-token systemd credential")?;
-                let token = oci_arm_catcher_core::expand_home(token);
-                state::private(&token, false)?;
-                std::fs::read_to_string(token).context("could not read MCP bearer token file")?
-            }
-        };
-        let bearer = bearer.trim().to_owned();
-        ensure!(
-            !bearer.is_empty() && bearer.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid MCP bearer credential"
-        );
+        let bearer = load_bearer(
+            file,
+            env_path,
+            std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+            std::env::var_os("MCP_TOKEN_FILE").as_deref(),
+            std::env::var_os("MCP_TOKEN").as_deref(),
+        )?;
         Self::initialize(endpoint, bearer, Duration::from_secs(45))
     }
 
@@ -228,6 +221,61 @@ impl Mcp {
     }
 }
 
+fn load_bearer(
+    file: &EnvFile,
+    env_path: Option<&Path>,
+    credentials_directory: Option<&OsStr>,
+    token_file: Option<&OsStr>,
+    token_env: Option<&OsStr>,
+) -> Result<String> {
+    if let Some(directory) = credentials_directory {
+        let path = Path::new(directory).join("mcp-token");
+        match std::fs::read_to_string(path) {
+            Ok(token) => return Ok(validate_bearer(&token)?.to_owned()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => bail!("could not load systemd MCP credential"),
+        }
+    }
+    let token_file = token_file.filter(|path| !path.is_empty()).or_else(|| {
+        file.get("MCP_TOKEN_FILE")
+            .filter(|p| !p.is_empty())
+            .map(OsStr::new)
+    });
+    let bearer = if let Some(path) = token_file {
+        let path = path.to_str().context("invalid MCP token file path")?;
+        let path = oci_arm_catcher_core::expand_home(path);
+        state::private(&path, false)?;
+        std::fs::read_to_string(path)
+            .map_err(|_| anyhow::anyhow!("could not read MCP bearer token file"))?
+    } else if let Some(token) = token_env {
+        token
+            .to_str()
+            .context("invalid MCP bearer credential")?
+            .to_owned()
+    } else {
+        let token = file
+            .get("MCP_TOKEN")
+            .context("set MCP_TOKEN, MCP_TOKEN_FILE or the mcp-token systemd credential")?;
+        let path = env_path.context("MCP_TOKEN in config requires a private settings file")?;
+        state::private(path, false)?;
+        token.clone()
+    };
+    Ok(validate_bearer(&bearer)?.to_owned())
+}
+
+fn validate_bearer(token: &str) -> Result<&str> {
+    let token = token.trim();
+    ensure!(
+        token != TOKEN_PLACEHOLDER,
+        "replace the MCP_TOKEN placeholder with an access token issued by Discord Notify"
+    );
+    ensure!(
+        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid MCP bearer credential"
+    );
+    Ok(token)
+}
+
 fn sse_reply(reader: impl std::io::BufRead, id: Option<u64>) -> Result<Value> {
     let mut buf = String::new();
     for line in reader.lines() {
@@ -273,7 +321,8 @@ fn validate_call(schema: &Value, arguments: &Value) -> Result<()> {
     for (field, val) in args {
         let property = &schema["properties"][field];
         ensure!(
-            property["type"] == "string" && val.is_string(),
+            matches!(property["type"].as_str(), Some("string") if val.is_string())
+                || matches!(property["type"].as_str(), Some("integer") if val.is_i64() || val.is_u64()),
             "Discord Notify MCP field schema is unsupported"
         );
         ensure!(
@@ -302,28 +351,32 @@ fn agent_id(file: &EnvFile) -> Result<String> {
     Ok(id)
 }
 
-pub fn check(file: &EnvFile) -> Result<()> {
-    let mut mcp = Mcp::open(file)?;
+pub fn check(file: &EnvFile, env_path: Option<&Path>) -> Result<()> {
+    let mut mcp = Mcp::open(file, env_path)?;
     let tools = mcp.tools()?;
-    for name in [
-        "send_notification",
-        "list_agents",
-        "get_notification_status",
-    ] {
-        let input = schema(&tools, name)?;
-        let output = tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .and_then(|tool| tool.get("outputSchema"));
-        println!(
-            "{name} input={input} output={}",
-            output.unwrap_or(&Value::Null)
-        );
-    }
-    let id = agent_id(file)?;
-    verify_route(&mut mcp, &tools, &id)?;
-    log("notification_route=verified agent=custom");
+    let agent = agent_id(file)?;
+    notification_schemas(&tools, &agent)?;
+    verify_route(&mut mcp, &tools, &agent)?;
+    log("notification_route=verified notification_schema=verified agent=custom");
     Ok(())
+}
+
+fn notification_schemas<'a>(tools: &'a [Value], agent: &str) -> Result<(&'a Value, &'a Value)> {
+    let send = schema(tools, "send_notification")?;
+    let status = schema(tools, "get_notification_status")?;
+    for event in ["info", "needs_approval", "error", "completed"] {
+        validate_call(
+            send,
+            &notification_args(agent, event, "Check", "Check", "schema-check"),
+        )?;
+    }
+    validate_call(status, &json!({"jobId":1}))?;
+    Ok((send, status))
+}
+
+fn notification_args(agent: &str, event: &str, title: &str, summary: &str, key: &str) -> Value {
+    json!({"agent":agent, "status":event, "title":title,
+        "task":"OCI ARM Catcher", "summary":summary, "idempotencyKey":key})
 }
 
 fn verify_route(mcp: &mut Mcp, tools: &[Value], agent: &str) -> Result<()> {
@@ -336,12 +389,10 @@ fn verify_route(mcp: &mut Mcp, tools: &[Value], agent: &str) -> Result<()> {
         .context("unrecognized MCP agent list")?;
     ensure!(
         agents.iter().any(|row| {
-            (row["agent"] == agent || row["id"] == agent || row["identifier"] == agent)
-                && row["enabled"] != false
-                && row["configured"] != false
-                && (row["threadId"].as_str().is_some_and(|id| !id.is_empty())
-                    || row["configured"] == true
-                    || row["hasThread"] == true)
+            row["agent"] == agent
+                && row["discordThreadId"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
         }),
         "MCP custom route could not be verified; configure its Discord thread in Discord Notify"
     );
@@ -353,36 +404,13 @@ struct Delivery {
     run_id: String,
     offset: usize,
     submitted: bool,
+    endpoint: Option<String>,
+    job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_id: Option<String>,
 }
 
-enum DeliveryStatus {
-    Delivered,
-    Pending,
-    Absent,
-    Failed,
-}
-
-fn delivery_status(value: &Value) -> Result<DeliveryStatus> {
-    let value = if value["notification"].is_object() {
-        &value["notification"]
-    } else {
-        value
-    };
-    match value["deliveryStatus"]
-        .as_str()
-        .or_else(|| value["status"].as_str())
-    {
-        Some("sent" | "delivered") => Ok(DeliveryStatus::Delivered),
-        Some("queued" | "pending" | "processing" | "retrying") => Ok(DeliveryStatus::Pending),
-        Some("not_found") => Ok(DeliveryStatus::Absent),
-        Some("failed" | "error") => Ok(DeliveryStatus::Failed),
-        _ if value["found"] == false => Ok(DeliveryStatus::Absent),
-        _ => bail!("unrecognized Discord notification delivery status"),
-    }
-}
-
-pub fn flush(file: &EnvFile) -> Result<()> {
+pub fn flush(file: &EnvFile, env_path: Option<&Path>) -> Result<()> {
     let override_enabled = std::env::var("NOTIFICATION_ENABLED")
         .ok()
         .map(|value| value.parse::<bool>())
@@ -409,19 +437,23 @@ pub fn flush(file: &EnvFile) -> Result<()> {
         return Ok(());
     }
     let agent = agent_id(file)?;
-    let mut mcp = Mcp::open(file)?;
+    let mut mcp = Mcp::open(file, env_path)?;
     let tools = mcp.tools()?;
     verify_route(&mut mcp, &tools, &agent)?;
-    let send = schema(&tools, "send_notification")?;
-    let status = schema(&tools, "get_notification_status")?;
+    let (send, status) = notification_schemas(&tools, &agent)?;
+    let endpoint = mcp.endpoint.clone();
     for notice in journal.notices.iter().skip(delivery.offset).take(5) {
         let key = format!("oci-arm-catcher-{}-{}", journal.run_id, delivery.offset);
-        let args = json!({"agent":agent, "status":notice.status, "title":notice.title,
-            "task":"OCI ARM Catcher", "summary":notice.summary, "idempotencyKey":key});
+        let args = notification_args(&agent, &notice.status, &notice.title, &notice.summary, &key);
         validate_call(send, &args)?;
-        if !deliver(&path, &mut delivery, status, args, |name, arguments| {
-            mcp.call(name, arguments)
-        })? {
+        if !deliver(
+            &path,
+            &mut delivery,
+            &endpoint,
+            status,
+            args,
+            |name, arguments| mcp.call(name, arguments),
+        )? {
             break;
         }
     }
@@ -431,83 +463,84 @@ pub fn flush(file: &EnvFile) -> Result<()> {
 fn deliver(
     path: &Path,
     delivery: &mut Delivery,
+    endpoint: &str,
     status: &Value,
     args: Value,
     mut call: impl FnMut(&str, Value) -> Result<Value>,
 ) -> Result<bool> {
-    let supports_key = status["properties"]["idempotencyKey"]["type"] == "string";
     ensure!(
-        supports_key || status["properties"]["notificationId"]["type"] == "string",
-        "MCP notification status lookup schema is unsupported"
+        delivery.notification_id.is_none() && (!delivery.submitted || delivery.endpoint.is_some()),
+        "legacy Discord submission needs review; preserve the cursor and reconcile its idempotency key"
     );
-    let mut lookup = if supports_key {
-        json!({"idempotencyKey": args["idempotencyKey"]})
-    } else {
-        json!({"notificationId": ""})
-    };
-    if status["required"]
-        .as_array()
-        .is_some_and(|r| r.contains(&json!("agent")))
-    {
-        lookup["agent"] = args["agent"].clone();
-    }
-    validate_call(status, &lookup)?;
+    ensure!(
+        if delivery.submitted {
+            delivery.endpoint.as_deref() == Some(endpoint)
+        } else {
+            delivery.endpoint.is_none() && delivery.job_id.is_none()
+        },
+        "MCP endpoint or submission state differs from the notification cursor"
+    );
 
-    if delivery.submitted {
-        update_lookup(&mut lookup, delivery, supports_key)?;
-        match delivery_status(&call("get_notification_status", lookup.clone())?)? {
-            DeliveryStatus::Delivered => {
-                advance(path, delivery)?;
-                return Ok(true);
-            }
-            DeliveryStatus::Pending => {
-                log("notification=queued");
-                return Ok(false);
-            }
-            DeliveryStatus::Absent if supports_key => {}
-            _ => bail!("Discord delivery needs review; preserving the recorded idempotency key"),
+    let agent = args["agent"].clone();
+    let job_id = if let Some(id) = delivery.job_id {
+        id
+    } else {
+        if !delivery.submitted {
+            delivery.submitted = true;
+            delivery.endpoint = Some(endpoint.into());
+            state::write(path, delivery)?;
         }
-    }
-    delivery.submitted = true;
-    state::write(path, delivery)?;
-    let result = call("send_notification", args)?;
-    delivery.notification_id = result["notificationId"]
-        .as_str()
-        .or_else(|| result["id"].as_str())
-        .map(str::to_owned);
-    state::write(path, delivery)?;
-    update_lookup(&mut lookup, delivery, supports_key)?;
-    match delivery_status(&call("get_notification_status", lookup)?)? {
-        DeliveryStatus::Delivered => {
+        // The server atomically associates the existing job with (agent, idempotencyKey).
+        // Replaying the same request recovers its jobId after a lost response.
+        let result = call("send_notification", args)?;
+        ensure!(
+            result["accepted"] == true && result["agent"] == agent,
+            "MCP enqueue was not confirmed"
+        );
+        let id = result["jobId"].as_u64().filter(|id| (1..=MAX_JOB_ID).contains(id))
+            .context("MCP enqueue did not return a valid jobId; the cursor will retry with the same idempotency key")?;
+        delivery.job_id = Some(id);
+        state::write(path, delivery)?;
+        id
+    };
+    ensure!(
+        (1..=MAX_JOB_ID).contains(&job_id),
+        "invalid persisted MCP jobId"
+    );
+    let lookup = json!({"jobId":job_id});
+    validate_call(status, &lookup)?;
+    let result = call("get_notification_status", lookup)?;
+    ensure!(
+        result["jobId"].as_u64() == Some(job_id) && result["agent"] == agent,
+        "MCP status does not match the recorded notification job"
+    );
+    match result["status"].as_str() {
+        Some("completed") => {
             advance(path, delivery)?;
             Ok(true)
         }
-        DeliveryStatus::Pending | DeliveryStatus::Absent => {
-            log("notification=queued_or_unconfirmed");
+        Some(status @ ("pending" | "processing")) => {
+            log(&format!("notification={status} job_id={job_id}"));
             Ok(false)
         }
-        DeliveryStatus::Failed => {
-            bail!("Discord notification failed; event retained in the journal")
+        Some("failed") => {
+            bail!("Discord notification job {job_id} failed; event retained in the journal")
         }
+        _ => bail!("unrecognized Discord notification delivery status"),
     }
-}
-
-fn update_lookup(lookup: &mut Value, delivery: &Delivery, supports_key: bool) -> Result<()> {
-    if !supports_key {
-        lookup["notificationId"] = json!(delivery.notification_id.as_ref().context(
-            "MCP requires notification ID after uncertain send; reconcile the idempotency key with the server operator"
-        )?);
-    }
-    Ok(())
 }
 
 fn advance(path: &Path, delivery: &mut Delivery) -> Result<()> {
     delivery.offset += 1;
     delivery.submitted = false;
-    delivery.notification_id = None;
+    delivery.endpoint = None;
+    let job_id = delivery
+        .job_id
+        .take()
+        .context("completed notification lacks a jobId")?;
     state::write(path, delivery)?;
     log(&format!(
-        "notification=delivered sequence={}",
+        "notification=delivered job_id={job_id} sequence={}",
         delivery.offset
     ));
     Ok(())
@@ -518,57 +551,360 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_does_not_confuse_queued_with_delivery() {
-        assert!(matches!(
-            delivery_status(&json!({"status":"queued"})).unwrap(),
-            DeliveryStatus::Pending
-        ));
-        assert!(matches!(
-            delivery_status(&json!({"status":"delivered"})).unwrap(),
-            DeliveryStatus::Delivered
-        ));
-        assert!(delivery_status(&json!({"status":"completed"})).is_err());
+    fn bearer_rejects_the_example_placeholder_and_invalid_values() {
+        for token in [TOKEN_PLACEHOLDER, " ", "bad bearer"] {
+            assert!(validate_bearer(token).is_err());
+        }
+        assert_eq!(
+            validate_bearer(" mock-access-token\n").unwrap(),
+            "mock-access-token"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bearer_precedence_and_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("catcher.env");
+        let settings = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        settings.persist(&env_path).unwrap();
+        let config_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(config_file.path(), "config-file-token").unwrap();
+        let env_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(env_file.path(), "env-file-token").unwrap();
+        let file = EnvFile::from([
+            ("MCP_TOKEN".into(), "config-token".into()),
+            (
+                "MCP_TOKEN_FILE".into(),
+                config_file.path().to_str().unwrap().into(),
+            ),
+        ]);
+        let credentials = dir.path().join("mcp-token");
+        std::fs::write(&credentials, "systemd-token").unwrap();
+        let resolve = |settings: &EnvFile, configured_file, env_token| {
+            load_bearer(
+                settings,
+                Some(&env_path),
+                Some(dir.path().as_os_str()),
+                configured_file,
+                env_token,
+            )
+        };
+        let env_token = Some(OsStr::new("env-token"));
+        let env_file_path = Some(env_file.path().as_os_str());
+        assert_eq!(
+            resolve(&file, env_file_path, env_token).unwrap(),
+            "systemd-token"
+        );
+        std::fs::write(&credentials, "invalid token").unwrap();
+        assert!(resolve(&file, env_file_path, env_token).is_err());
+        std::fs::remove_file(credentials).unwrap();
+        assert_eq!(
+            resolve(&file, env_file_path, env_token).unwrap(),
+            "env-file-token"
+        );
+        assert_eq!(
+            resolve(&file, None, env_token).unwrap(),
+            "config-file-token"
+        );
+        std::fs::set_permissions(config_file.path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(resolve(&file, None, env_token).is_err());
+        let direct = EnvFile::from([("MCP_TOKEN".into(), "config-token".into())]);
+        assert_eq!(resolve(&direct, None, env_token).unwrap(), "env-token");
+        assert_eq!(resolve(&direct, None, None).unwrap(), "config-token");
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve(&direct, None, None).is_err());
+    }
+
+    fn status_schema() -> Value {
+        json!({"type":"object","required":["jobId"],"properties":{"jobId":{"type":"integer"}}})
+    }
+
+    fn test_args() -> Value {
+        notification_args("custom", "info", "Test", "Test", "stable-key")
     }
 
     #[test]
-    fn timed_out_send_restarts_from_status_without_duplicate_send() {
+    fn ambiguous_enqueue_recovers_job_id_and_polls_until_completed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delivery.json");
-        let schema = json!({"type":"object","properties":{"idempotencyKey":{"type":"string"}}});
-        let args = json!({"agent":"custom","idempotencyKey":"stable-key"});
+        let schema = status_schema();
         let mut delivery = Delivery::default();
+        let mut jobs = std::collections::HashMap::new();
+        let mut send = |name: &str, actual: Value| {
+            assert_eq!(name, "send_notification");
+            assert_eq!(actual, test_args());
+            let key = (
+                actual["agent"].to_string(),
+                actual["idempotencyKey"].to_string(),
+            );
+            if jobs.insert(key, 42).is_none() {
+                bail!("mock connection timeout after accepting send");
+            }
+            // A duplicate response can already say completed. Only a status lookup advances.
+            Ok(
+                json!({"accepted":true,"duplicate":true,"jobId":42,"agent":"custom","queueStatus":"completed"}),
+            )
+        };
+
         let result = deliver(
             &path,
             &mut delivery,
+            ENDPOINT,
             &schema,
-            args.clone(),
-            |name, actual| {
-                assert_eq!(name, "send_notification");
-                assert_eq!(actual["idempotencyKey"], "stable-key");
-                bail!("mock connection timeout after accepting send");
-            },
+            test_args(),
+            &mut send,
         );
         assert!(result.is_err());
         let mut restored = state::read::<Delivery>(&path).unwrap().unwrap();
         assert!(restored.submitted);
         assert_eq!(restored.offset, 0);
-        let mut replies = ["queued", "sent"].into_iter();
-        for expected in [false, true] {
+        assert_eq!(restored.job_id, None);
+
+        assert!(
+            deliver(
+                &path,
+                &mut restored,
+                "https://other.example/mcp",
+                &schema,
+                test_args(),
+                |_, _| {
+                    panic!("ambiguous enqueue must stay on the original endpoint");
+                }
+            )
+            .is_err()
+        );
+
+        let result = deliver(
+            &path,
+            &mut restored,
+            ENDPOINT,
+            &schema,
+            test_args(),
+            |name, actual| {
+                if name == "send_notification" {
+                    return send(name, actual);
+                }
+                assert_eq!(name, "get_notification_status");
+                assert_eq!(actual, json!({"jobId":42}));
+                assert_eq!(
+                    state::read::<Delivery>(&path).unwrap().unwrap().job_id,
+                    Some(42)
+                );
+                bail!("mock status timeout");
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(jobs.len(), 1);
+        let mut restored = state::read::<Delivery>(&path).unwrap().unwrap();
+        assert_eq!(restored.job_id, Some(42));
+
+        for (status, advances) in [
+            ("pending", false),
+            ("processing", false),
+            ("completed", true),
+        ] {
             let delivered = deliver(
                 &path,
                 &mut restored,
+                ENDPOINT,
                 &schema,
-                args.clone(),
+                test_args(),
                 |name, actual| {
                     assert_eq!(name, "get_notification_status");
-                    assert_eq!(actual["idempotencyKey"], "stable-key");
-                    Ok(json!({"status": replies.next().unwrap()}))
+                    assert_eq!(actual, json!({"jobId":42}));
+                    Ok(json!({"status":status,"jobId":42,"agent":"custom"}))
                 },
             )
             .unwrap();
-            assert_eq!(delivered, expected);
+            assert_eq!(delivered, advances);
         }
         assert_eq!(state::read::<Delivery>(&path).unwrap().unwrap().offset, 1);
+    }
+
+    #[test]
+    fn failed_missing_or_mismatched_jobs_keep_the_cursor_and_never_enqueue_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.json");
+        let mut delivery = Delivery {
+            submitted: true,
+            endpoint: Some(ENDPOINT.into()),
+            job_id: Some(42),
+            ..Delivery::default()
+        };
+        state::write(&path, &delivery).unwrap();
+        for response in [
+            Ok(
+                json!({"status":"failed","jobId":42,"agent":"custom","lastError":"private-details"}),
+            ),
+            Ok(json!({"status":"completed","jobId":43,"agent":"custom"})),
+            Ok(json!({"status":"completed","jobId":42,"agent":"other"})),
+            Ok(json!({"status":"delivered","jobId":42,"agent":"custom"})),
+            Err(anyhow::anyhow!(
+                "MCP tool get_notification_status reported an error"
+            )),
+        ] {
+            let error = deliver(
+                &path,
+                &mut delivery,
+                ENDPOINT,
+                &status_schema(),
+                test_args(),
+                |name, actual| {
+                    assert_eq!(name, "get_notification_status");
+                    assert_eq!(actual, json!({"jobId":42}));
+                    response
+                        .as_ref()
+                        .cloned()
+                        .map_err(|_| anyhow::anyhow!("job not found"))
+                },
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("private-details"));
+            let persisted = state::read::<Delivery>(&path).unwrap().unwrap();
+            assert_eq!(persisted.offset, 0);
+            assert_eq!(persisted.job_id, Some(42));
+        }
+    }
+
+    #[test]
+    fn legacy_idle_cursor_resumes_and_legacy_submissions_require_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.json");
+        let mut legacy: Delivery = serde_json::from_value(json!({
+            "run_id":"old","offset":2,"submitted":false,"notification_id":null
+        }))
+        .unwrap();
+        let result = deliver(
+            &path,
+            &mut legacy,
+            ENDPOINT,
+            &status_schema(),
+            test_args(),
+            |name, _| {
+                assert_eq!(name, "send_notification");
+                Ok(json!({"accepted":true,"jobId":"42","agent":"custom"}))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(legacy.offset, 2);
+        assert!(legacy.submitted);
+        assert!(legacy.job_id.is_none());
+
+        for notification_id in [Value::Null, json!("42")] {
+            let mut ambiguous: Delivery = serde_json::from_value(json!({
+                "run_id":"old","offset":2,"submitted":true,"notification_id":notification_id
+            }))
+            .unwrap();
+            assert!(
+                deliver(
+                    &path,
+                    &mut ambiguous,
+                    ENDPOINT,
+                    &status_schema(),
+                    test_args(),
+                    |_, _| {
+                        panic!("legacy submission must be reconciled before calling MCP");
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamable_http_enqueue_and_status_use_discord_notify_wire_format() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for expected in [
+                "initialize",
+                "notifications/initialized",
+                "send_notification",
+                "get_notification_status",
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut length = 0;
+                let mut auth = false;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = raw.trim().parse().unwrap();
+                    }
+                    auth |= line
+                        .trim()
+                        .eq_ignore_ascii_case("authorization: Bearer mock-token");
+                }
+                assert!(auth);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                let output = match expected {
+                    "initialize" => {
+                        assert_eq!(request["method"], expected);
+                        json!({"protocolVersion":VERSION,"capabilities":{"tools":{}}})
+                    }
+                    "notifications/initialized" => {
+                        assert_eq!(request["method"], expected);
+                        socket.write_all(b"HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    _ => {
+                        assert_eq!(request["method"], "tools/call");
+                        assert_eq!(request["params"]["name"], expected);
+                        let args = &request["params"]["arguments"];
+                        let result = if expected == "send_notification" {
+                            assert_eq!(*args, test_args());
+                            json!({"accepted":true,"duplicate":false,"jobId":42,"agent":"custom","status":"info","queueStatus":"pending"})
+                        } else {
+                            assert_eq!(*args, json!({"jobId":42}));
+                            json!({"jobId":42,"agent":"custom","status":"completed","notificationStatus":"info"})
+                        };
+                        json!({"content":[{"type":"text","text":result.to_string()}]})
+                    }
+                };
+                let envelope = json!({"jsonrpc":"2.0","id":request["id"],"result":output});
+                let event = format!("event: message\ndata: {envelope}\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}", event.len()).unwrap();
+            }
+        });
+        let mut mcp = Mcp::initialize(
+            endpoint.clone(),
+            "mock-token".into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.json");
+        let mut delivery = Delivery::default();
+        assert!(
+            deliver(
+                &path,
+                &mut delivery,
+                &endpoint,
+                &status_schema(),
+                test_args(),
+                |name, args| { mcp.call(name, args) }
+            )
+            .unwrap()
+        );
+        assert_eq!(state::read::<Delivery>(&path).unwrap().unwrap().offset, 1);
+        server.join().unwrap();
     }
 
     #[cfg(unix)]

@@ -1,6 +1,8 @@
 //! Validate the Free Tier subscription, platform image and tenancy-wide resource usage.
 
-use anyhow::{Result, ensure};
+use std::net::Ipv4Addr;
+
+use anyhow::{Context as _, Result, ensure};
 use oci_arm_catcher_core::{A1_FLEX, Api as _, Client, LaunchDetails, Plan};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,10 +51,7 @@ impl Usage {
 
 pub fn validate_request(plan: &Plan, count: u64) -> Result<()> {
     let d = &plan.details;
-    ensure!(
-        d.shape == A1_FLEX && !d.create_vnic_details.assign_public_ip,
-        CostRisk("only A1 Flex with a private IP is allowed")
-    );
+    ensure!(d.shape == A1_FLEX, CostRisk("only A1 Flex is allowed"));
     ensure!(
         count > 0 && d.shape_config.ocpus.fract() == 0.0,
         CostRisk("positive count and whole A1 OCPUs required")
@@ -170,10 +169,7 @@ pub fn preflight(
         "iaas",
         &format!("/20160918/subnets/{}", d.create_vnic_details.subnet_id),
     )?;
-    ensure!(
-        subnet["lifecycleState"] == "AVAILABLE" && subnet["prohibitPublicIpOnVnic"] == true,
-        CostRisk("could not verify the configured subnet prohibits public IPs")
-    );
+    validate_subnet(&subnet, d.create_vnic_details.assign_public_ip)?;
     let image: Value = client.get(
         "iaas",
         &format!("/20160918/images/{}", d.source_details.image_id),
@@ -237,6 +233,50 @@ pub fn preflight(
     }
     check_limits(&usage, d, remaining as f64)?;
     Ok(usage)
+}
+
+fn validate_subnet(subnet: &Value, public: bool) -> Result<()> {
+    ensure!(
+        subnet["lifecycleState"] == "AVAILABLE",
+        CostRisk("could not verify the configured subnet is available")
+    );
+    let prohibits_public_ip = subnet["prohibitPublicIpOnVnic"]
+        .as_bool()
+        .context(CostRisk(
+            "could not verify the configured subnet's public IP policy",
+        ))?;
+    if public {
+        ensure!(
+            !prohibits_public_ip
+                && matches!(
+                    subnet["prohibitInternetIngress"],
+                    Value::Null | Value::Bool(false)
+                ),
+            CostRisk("configured subnet does not permit a public IPv4 address")
+        );
+        ensure!(
+            is_ipv4_cidr(&subnet["cidrBlock"])
+                || subnet["ipv4CidrBlocks"]
+                    .as_array()
+                    .is_some_and(|blocks| { blocks.iter().any(is_ipv4_cidr) }),
+            CostRisk("could not verify the configured subnet has an IPv4 CIDR")
+        );
+    }
+    // Once the Free Tier subscription and home region are verified, LaunchInstance
+    // can attach one Oracle-provided ephemeral public IPv4 on the primary VNIC.
+    // Oracle documents no separate address charge. Egress has its own allowance.
+    // https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/assign-public-ip-instance-launch.htm
+    // https://blogs.oracle.com/developers/setting-up-a-virtual-cloud-network-vcn-in-oci
+    Ok(())
+}
+
+fn is_ipv4_cidr(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|cidr| cidr.split_once('/'))
+        .is_some_and(|(addr, prefix)| {
+            addr.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 32)
+        })
 }
 
 fn platform_image(image: &Value, os_version: &str, boot_gb: u64) -> bool {
@@ -307,5 +347,33 @@ mod tests {
             "24.04",
             50
         ));
+    }
+
+    #[test]
+    fn public_ip_requires_an_available_subnet_with_ipv4_and_public_ip_support() {
+        for (subnet, passes) in [
+            (
+                json!({"lifecycleState":"AVAILABLE","prohibitPublicIpOnVnic":false,"cidrBlock":"10.0.0.0/24"}),
+                true,
+            ),
+            (
+                json!({"lifecycleState":"AVAILABLE","prohibitPublicIpOnVnic":false,"ipv4CidrBlocks":["10.0.0.0/24"]}),
+                true,
+            ),
+            (
+                json!({"lifecycleState":"AVAILABLE","prohibitPublicIpOnVnic":false,"ipv6CidrBlock":"2001:db8::/64"}),
+                false,
+            ),
+            (
+                json!({"lifecycleState":"AVAILABLE","prohibitPublicIpOnVnic":false,"prohibitInternetIngress":true,"cidrBlock":"10.0.0.0/24"}),
+                false,
+            ),
+            (
+                json!({"lifecycleState":"UPDATING","prohibitPublicIpOnVnic":false,"cidrBlock":"10.0.0.0/24"}),
+                false,
+            ),
+        ] {
+            assert_eq!(validate_subnet(&subnet, true).is_ok(), passes, "{subnet}");
+        }
     }
 }

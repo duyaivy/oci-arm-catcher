@@ -9,15 +9,15 @@ use crate::settings::{self, EnvFile};
 use crate::{hunt, mcp, state};
 
 pub fn run(args: &Args) -> Result<()> {
-    let (_, file) = settings::load_env_file(&args.common)?;
+    let (env_path, file) = settings::load_env_file(&args.common)?;
     match &args.command {
         None => catch(&args.launch, &args.common, &file, false),
         Some(Command::Run(launch)) => catch(&launch.or(&args.launch), &args.common, &file, false),
         Some(Command::DryRun(launch)) => catch(&launch.or(&args.launch), &args.common, &file, true),
         Some(Command::Check) => check(&args.common),
         Some(Command::Discover(discover)) => self::discover(discover, &args.common, &file),
-        Some(Command::CheckNotify) => mcp::check(&file),
-        Some(Command::Notify) => mcp::flush(&file),
+        Some(Command::CheckNotify) => mcp::check(&file, env_path.as_deref()),
+        Some(Command::Notify) => mcp::flush(&file, env_path.as_deref()),
     }
 }
 
@@ -104,7 +104,7 @@ fn discover(args: &DiscoverArgs, common: &CommonArgs, env_file: &EnvFile) -> Res
     }
     let matching: Vec<_> = subnets
         .iter()
-        .filter(|s| s.prohibit_public_ip_on_vnic.unwrap_or(false) == args.private)
+        .filter(|s| s.prohibit_public_ip_on_vnic == Some(args.private))
         .collect();
     match matching.as_slice() {
         [] => println!("# No {visibility} subnet found in this compartment."),

@@ -63,10 +63,14 @@ pub fn parse_env(text: &str) -> EnvFile {
             continue;
         }
         let value = env_value(value);
-        let value = value
-            .replace("${HOME}", &home)
-            .replace("$HOME", &home)
-            .replace("%USERPROFILE%", &home);
+        let value = if key == "MCP_TOKEN" {
+            value.to_owned()
+        } else {
+            value
+                .replace("${HOME}", &home)
+                .replace("$HOME", &home)
+                .replace("%USERPROFILE%", &home)
+        };
         vars.insert(key.to_owned(), value);
     }
     vars

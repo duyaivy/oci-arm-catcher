@@ -42,16 +42,27 @@ up.
 
 ## Deploy this checkout
 
-Use the [Ubuntu systemd runbook](deploy/README.md) and [configuration template](.env.example).
-Build from this checkout with `cargo build --release --locked`. Upstream release binaries and the legacy scripts have their own behavior.
+Build this checkout with Rust 1.92 or newer and a C toolchain. The binary uses your OCI signing profile and talks directly to OCI over HTTPS.
 
-The default request is one private `VM.Standard.A1.Flex` instance in Singapore with 1 OCPU, 6 GB RAM, a 50 GB boot volume and a standard Ubuntu 24.04 ARM64 image. The process allows up to 2,016 launch attempts or seven days at a 300-second capacity retry interval. Change launch settings in the configuration file, subject to the verified Free Tier rules in the runbook.
+The default request is one `VM.Standard.A1.Flex` instance without a public IPv4 address, with 1 OCPU, 6 GB RAM, a 50 GB boot volume and a standard Ubuntu 24.04 ARM64 image. Either a public or private subnet works with `ASSIGN_PUBLIC_IP=false`. Set it to `true` to request an ephemeral public IPv4 on a public IPv4 subnet. Oracle documents no separate charge for the address. Outbound traffic has a separate 10 TB/month Always Free allowance. [OCI public IPs](https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/assign-public-ip-instance-launch.htm) · [OCI VCN pricing guidance](https://blogs.oracle.com/developers/setting-up-a-virtual-cloud-network-vcn-in-oci) · [Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm#OutboundDataTransfer)
 
-1. Create the least-privilege Oracle profile and fill in the configuration.
-2. Run `oci-arm-catcher check` to test signed OCI reads and `oci-arm-catcher discover --private` to discover image, AD and subnet OCIDs.
-3. Run `oci-arm-catcher dry-run` to check the request and usage limits.
-4. Run `oci-arm-catcher check-notify` with the Discord Notify credential to discover the tools and verify the `custom` thread.
-5. Start the provisioner and, when configured, the independent notification timer.
+### macOS ARM64
+
+Run these commands from `oci-arm-catcher/`. If you already have a settings file, use its path in the commands. Set `SSH_KEY_FILE` to your SSH public key and use the OCI region in your existing profile. The default state path is `~/Library/Application Support/oci-arm-catcher`. [Configuration guide](deploy/ENV_SETUP.md)
+
+```bash
+[ -e catcher.env ] || install -m 0600 .env.example catcher.env
+cargo build --release --locked
+./target/release/oci-arm-catcher --env-file catcher.env --oci-config "$HOME/.oci/config" check
+./target/release/oci-arm-catcher --env-file catcher.env --oci-config "$HOME/.oci/config" dry-run
+./target/release/oci-arm-catcher --env-file catcher.env check-notify
+```
+
+`check-notify` needs a Discord Notify bearer and validates the tool inputs and the `custom` thread without posting a message. `dry-run` verifies the subscription, home region, subnet, platform image and quotas with read-only OCI requests.
+
+### Ubuntu VPS
+
+Follow the runbook to install the binary, credentials and systemd units, then enable the provisioner and the separate notification timer. The default hunt runs for up to seven days or 2,016 attempts, with 300 seconds between capacity retries. [Ubuntu systemd runbook](deploy/README.md)
 
 HTTP 429 uses a 15/30/60/120 minute exponential hold with positive jitter, extended by `Retry-After` when applicable. The fifth consecutive 429 stops provisioning. After a timeout or ambiguous server reply, the journal keeps the same request and token, reconciles OCI instances first, and stops near token expiry. The terminal journal prevents automatic reallocation after reboot. Read the [source review](AUDIT.md) for findings and verification limits.
 
@@ -109,9 +120,10 @@ Use the systemd journal in the `oci-arm-catcher` namespace. Logs report OCI requ
 The core crate handles signing, HTTP transport and OCI response classification. The CLI owns the persistent hunt, Free Tier guard and Discord outbox. The integration fixture uses Python 3 and local loopback only.
 
 ```bash
-cargo fmt --check
+cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --locked
+cargo build --release --locked
 cargo audit
 ```
 
