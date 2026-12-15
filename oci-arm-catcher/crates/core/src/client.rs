@@ -100,6 +100,18 @@ impl Client {
             .map(|(value, _, id)| (value, id))
     }
 
+    /// Signed POST for a paginated read-only operation such as RequestSummarizedUsages.
+    pub fn post_with_page<B: Serialize, T: DeserializeOwned>(
+        &self,
+        service: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<(T, Option<String>)> {
+        let bytes = serde_json::to_vec(body).map_err(|_| invalid_response())?;
+        self.request(service, path, Some(&bytes), &[])
+            .map(|(value, page, _)| (value, page))
+    }
+
     /// Signed list, requiring an array or an explicit `items` array and following pagination.
     pub fn list<T: DeserializeOwned>(&self, service: &str, path: &str) -> Result<Vec<T>> {
         #[derive(serde::Deserialize)]

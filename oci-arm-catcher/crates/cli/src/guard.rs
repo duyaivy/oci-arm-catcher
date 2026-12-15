@@ -1,5 +1,6 @@
-//! Validate the Free Tier subscription, platform image and tenancy-wide resource usage.
+//! Validate the OCI subscription, platform image and tenancy-wide Always Free usage.
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context as _, Result, ensure};
@@ -10,8 +11,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const OCPU: f64 = 2.0;
 const MEMORY: f64 = 12.0;
-// Oracle's ASEAN price list currently differs from the 200 GB Always Free guide.
+// Keep the catcher's existing ceiling below the 200 GB in Oracle's Always Free guide.
 const STORAGE: f64 = 100.0;
+pub const COST_WINDOW: &str = "completed UTC days this month, with at least three days of lookback";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -19,9 +21,24 @@ pub struct CostRisk(pub &'static str);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Subscription {
+struct SubscriptionSummary {
     plan_type: String,
     upgrade_state: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Subscription {
+    FreeTier,
+    Payg,
+}
+
+impl Subscription {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FreeTier => "FREE_TIER/PROMO",
+            Self::Payg => "PAYG/UPGRADED",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,7 +60,7 @@ pub struct Usage {
 impl Usage {
     pub fn describe(&self) -> String {
         format!(
-            "FREE_TIER/PROMO, tenancy home region. OCI used: {:.2}/2 OCPU, {:.2}/12 GB RAM, {:.2}/100 GB boot + block (catcher ceiling)",
+            "Home-region tenancy usage: {:.2}/2 OCPU, {:.2}/12 GB RAM, {:.2}/100 GB boot + block (catcher ceilings)",
             self.ocpus, self.memory, self.volumes
         )
     }
@@ -88,12 +105,12 @@ pub fn valid_ocid(value: &str, kind: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
-fn account_and_domains(client: &Client) -> Result<Vec<String>> {
+pub fn subscription(client: &Client) -> Result<Subscription> {
     ensure!(
         client.home_region()?.as_deref() == Some(client.region()),
         CostRisk("home region could not be verified")
     );
-    let subscription: Vec<Subscription> = client.list(
+    let subscriptions: Vec<SubscriptionSummary> = client.list(
         "subscriptions",
         &format!(
             "/20191001/subscriptions?compartmentId={}&ospHomeRegion={}",
@@ -101,25 +118,19 @@ fn account_and_domains(client: &Client) -> Result<Vec<String>> {
             client.region()
         ),
     )?;
-    match subscription.as_slice() {
-        [sub] if sub.plan_type == "FREE_TIER" && sub.upgrade_state.as_deref() == Some("PROMO") => {}
-        _ => {
-            return Err(CostRisk(
-                "OCI has not verified a single non-upgraded Free Tier subscription",
-            )
-            .into());
+    // OSP Gateway SubscriptionSummary (20191001), not the Organizations API.
+    // https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html
+    if let [sub] = subscriptions.as_slice() {
+        match (sub.plan_type.as_str(), sub.upgrade_state.as_deref()) {
+            ("FREE_TIER", Some("PROMO")) => return Ok(Subscription::FreeTier),
+            ("PAYG", Some("UPGRADED")) => return Ok(Subscription::Payg),
+            _ => {}
         }
     }
-    let domains: Vec<_> = client
-        .availability_domains()?
-        .into_iter()
-        .map(|ad| ad.name)
-        .collect();
-    ensure!(
-        !domains.is_empty(),
-        CostRisk("OCI did not report the tenancy availability domains")
-    );
-    Ok(domains)
+    Err(
+        CostRisk("OCI must report one verified FREE_TIER/PROMO or PAYG/UPGRADED subscription")
+            .into(),
+    )
 }
 
 fn limit(
@@ -149,7 +160,9 @@ fn check_limits(usage: &Usage, d: &LaunchDetails, count: f64) -> Result<()> {
             && usage.volumes
                 + d.source_details.boot_volume_size_in_gbs.unwrap_or(50) as f64 * count
                 <= STORAGE,
-        CostRisk("requested resources exceed the verified Always Free allocation")
+        CostRisk(
+            "requested resources exceed the tenancy ceiling of 2 OCPU, 12 GB RAM or 100 GB boot + block"
+        )
     );
     Ok(())
 }
@@ -160,16 +173,25 @@ pub fn preflight(
     os_version: &str,
     remaining: u64,
 ) -> Result<Usage> {
-    let domains = account_and_domains(client)?;
+    let domains: Vec<_> = client
+        .availability_domains()?
+        .into_iter()
+        .map(|ad| ad.name)
+        .collect();
     ensure!(
         domains.contains(&d.availability_domain),
-        "launch availability domain is outside the home region"
+        CostRisk("launch availability domain could not be verified in the home region")
     );
     let subnet: Value = client.get(
         "iaas",
         &format!("/20160918/subnets/{}", d.create_vnic_details.subnet_id),
     )?;
     validate_subnet(&subnet, d.create_vnic_details.assign_public_ip)?;
+    let subnet_ad = &subnet["availabilityDomain"];
+    ensure!(
+        subnet_ad.is_null() || subnet_ad == &d.availability_domain,
+        CostRisk("configured subnet is outside the launch availability domain")
+    );
     let image: Value = client.get(
         "iaas",
         &format!("/20160918/images/{}", d.source_details.image_id),
@@ -225,7 +247,7 @@ pub fn preflight(
                         target
                             .fractional_availability
                             .or(target.available.map(|u| u as f64))
-                    )? >= requested,
+                    )? >= if remaining == 0 { 0.0 } else { requested },
                     CostRisk("requested resources exceed the target compartment or AD quota")
                 );
             }
@@ -262,7 +284,7 @@ fn validate_subnet(subnet: &Value, public: bool) -> Result<()> {
             CostRisk("could not verify the configured subnet has an IPv4 CIDR")
         );
     }
-    // Once the Free Tier subscription and home region are verified, LaunchInstance
+    // Once the subscription and home region are verified, LaunchInstance
     // can attach one Oracle-provided ephemeral public IPv4 on the primary VNIC.
     // Oracle documents no separate address charge. Egress has its own allowance.
     // https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/assign-public-ip-instance-launch.htm
@@ -296,38 +318,56 @@ fn platform_image(image: &Value, os_version: &str, boot_gb: u64) -> bool {
             .is_some_and(|size| size != 0 && size <= boot_gb * 1024)
 }
 
-/// Report posted costs for the previous two complete UTC days when explicitly enabled.
+/// Return one positive actual USD cost, or zero after verifying all returned cost rows.
 pub fn costs(client: &Client, now: u64) -> Result<Option<f64>> {
-    let end = now / 86400 * 86400;
-    let date = |value| -> Result<String> {
-        Ok(OffsetDateTime::from_unix_timestamp(value as i64)?.format(&Rfc3339)?)
-    };
-    let result: Value = client.post(
-        "usageapi",
-        "/20200107/usage",
-        &json!({
-            "tenantId": client.tenancy(),
-            "granularity": "DAILY",
-            "queryType": "COST",
-            "timeUsageStarted": date(end.saturating_sub(2 * 86400))?,
-            "timeUsageEnded": date(end)?
-        }),
-        &[],
-    )?;
-    let Some(items) = result["items"].as_array() else {
-        return Ok(None);
-    };
-    let mut total = 0.0;
-    for row in items {
-        let Some(amount) = row["computedAmount"].as_f64().filter(|v| v.is_finite()) else {
-            return Ok(None);
-        };
-        if row["currency"] != "USD" {
-            return Ok(None);
+    let end = OffsetDateTime::from_unix_timestamp(i64::try_from(now)?)?
+        .replace_time(time::Time::MIDNIGHT);
+    let month = end.replace_day(1)?;
+    let start = month.min(end - time::Duration::days(3));
+    let body = json!({
+        "tenantId": client.tenancy(),
+        "granularity": "DAILY",
+        "queryType": "COST",
+        "groupBy": ["skuPartNumber", "currency"],
+        "timeUsageStarted": start.format(&Rfc3339)?,
+        "timeUsageEnded": end.format(&Rfc3339)?
+    });
+    let base = "/20200107/usage";
+    let mut path = base.to_owned();
+    let mut seen = HashSet::new();
+    let mut has_zero = false;
+    let mut incomplete = false;
+    loop {
+        let (result, next): (Value, _) = client.post_with_page("usageapi", &path, &body)?;
+        if let Some(items) = result["items"].as_array() {
+            for row in items {
+                if row["currency"] != "USD"
+                    || !matches!(row["isForecast"], Value::Null | Value::Bool(false))
+                {
+                    incomplete = true;
+                    continue;
+                }
+                match row["computedAmount"].as_f64().filter(|v| v.is_finite()) {
+                    Some(amount) if amount > 0.0 => return Ok(Some(amount)),
+                    Some(amount) => has_zero |= amount == 0.0,
+                    None => incomplete = true,
+                }
+            }
+        } else {
+            incomplete = true;
         }
-        total += amount.max(0.0);
+        let Some(next) = next else {
+            return Ok((has_zero && !incomplete).then_some(0.0));
+        };
+        ensure!(
+            seen.insert(next.clone()) && seen.len() <= 100,
+            CostRisk("OCI billing pagination could not be verified")
+        );
+        path = format!(
+            "{base}?page={}",
+            oci_arm_catcher_core::client::query_value(&next)
+        );
     }
-    Ok((!items.is_empty()).then_some(total))
 }
 
 #[cfg(test)]

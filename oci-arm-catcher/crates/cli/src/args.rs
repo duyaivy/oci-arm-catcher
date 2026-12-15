@@ -32,6 +32,8 @@ pub enum Command {
     Check,
     /// Perform a read-only provisioning preflight.
     DryRun(LaunchArgs),
+    /// Recheck OCI and unblock a cost_risk journal without launching.
+    Resume(LaunchArgs),
     /// Discover and verify Discord Notify MCP, without sending a message.
     CheckNotify,
     /// Drain pending notifications without accessing OCI.

@@ -5,15 +5,23 @@ use oci_arm_catcher_core::{Api as _, Client, Profile};
 
 use crate::args::{Args, Command, CommonArgs, DiscoverArgs, LaunchArgs};
 use crate::exit::UsageError;
+use crate::hunt::Mode;
 use crate::settings::{self, EnvFile};
 use crate::{hunt, mcp, state};
 
 pub fn run(args: &Args) -> Result<()> {
     let (env_path, file) = settings::load_env_file(&args.common)?;
     match &args.command {
-        None => catch(&args.launch, &args.common, &file, false),
-        Some(Command::Run(launch)) => catch(&launch.or(&args.launch), &args.common, &file, false),
-        Some(Command::DryRun(launch)) => catch(&launch.or(&args.launch), &args.common, &file, true),
+        None => catch(&args.launch, &args.common, &file, Mode::Run),
+        Some(Command::Run(launch)) => {
+            catch(&launch.or(&args.launch), &args.common, &file, Mode::Run)
+        }
+        Some(Command::DryRun(launch)) => {
+            catch(&launch.or(&args.launch), &args.common, &file, Mode::DryRun)
+        }
+        Some(Command::Resume(launch)) => {
+            catch(&launch.or(&args.launch), &args.common, &file, Mode::Resume)
+        }
         Some(Command::Check) => check(&args.common),
         Some(Command::Discover(discover)) => self::discover(discover, &args.common, &file),
         Some(Command::CheckNotify) => mcp::check(&file, env_path.as_deref()),
@@ -34,7 +42,7 @@ fn client(common: &CommonArgs) -> Result<Client> {
     oci_arm_catcher_core::connect(&profile).context("could not configure OCI request signing")
 }
 
-fn catch(launch: &LaunchArgs, common: &CommonArgs, file: &EnvFile, dry_run: bool) -> Result<()> {
+fn catch(launch: &LaunchArgs, common: &CommonArgs, file: &EnvFile, mode: Mode) -> Result<()> {
     let plan = settings::plan(launch, file)?;
     let client = client(common)?;
     let region =
@@ -43,7 +51,7 @@ fn catch(launch: &LaunchArgs, common: &CommonArgs, file: &EnvFile, dry_run: bool
         client.region() == region,
         "configured REGION must match the OCI profile"
     );
-    hunt::run(&client, &plan, file, dry_run)
+    hunt::run(&client, &plan, file, mode)
 }
 
 fn check(common: &CommonArgs) -> Result<()> {

@@ -30,6 +30,14 @@ def record(entry):
             trace.write(json.dumps(entry) + "\n")
 
 
+def override(name, default):
+    path = os.environ.get(name)
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as fixture:
+            return json.load(fixture)
+    return default
+
+
 def created(token="", details=None):
     details = details or {}
     return {
@@ -70,11 +78,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/availabilityDomains"):
             self.reply(200, [{"name": ad} for ad in ADS])
         elif path.endswith("/subscriptions"):
-            plan = "PAYG" if MODE == "paid" else "FREE_TIER"
-            self.reply(200, {"items": [{"planType": plan, "upgradeState": "PROMO"}]})
+            plan, upgrade = ("PAYG", "UPGRADED") if MODE.startswith("payg") else ("FREE_TIER", "PROMO")
+            if MODE == "paid":
+                plan = "PAYG"
+            self.reply(200, {"items": override("MOCK_SUBSCRIPTIONS", [{"planType": plan, "upgradeState": upgrade}])})
         elif path.endswith("/resourceAvailability"):
             used = 190 if MODE == "quota" and "/total-storage-gb/" in path else 0
-            self.reply(200, {} if MODE == "unknown" else {"used": used, "available": 200})
+            query = parse_qs(parsed.query)
+            if query["availabilityDomain"] == [ADS[1]]:
+                used = {
+                    "payg_core_quota": {"standard-a1-core-count": 2},
+                    "payg_memory_quota": {"standard-a1-memory-count": 7},
+                    "payg_storage_quota": {"total-storage-gb": 51},
+                }.get(MODE, {}).get(path.split("/")[-2], used)
+            available = 0 if MODE == "payg_target_quota" and query["compartmentId"] != ["ocid1.tenancy.oc1..mock"] else 200
+            self.reply(200, {} if MODE == "unknown" else {"used": used, "available": available})
         elif path.endswith("/subnets"):
             self.reply(200, [{
                 "id": SUBNET, "displayName": "private-subnet", "cidrBlock": "10.0.0.0/24",
@@ -121,8 +139,23 @@ class Handler(BaseHTTPRequestHandler):
         details = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
         token = self.headers.get("opc-retry-token")
         record({"method": "POST", "path": self.path, "token": token, "details": details})
-        if self.path == "/20200107/usage":
-            self.reply(200, {"items": [{"computedAmount": 1.25, "currency": "USD"}]})
+        parsed = urlsplit(self.path)
+        if parsed.path == "/20200107/usage":
+            if MODE == "payg_billing_forbidden":
+                self.reply(403, {"code": "NotAuthorized", "message": "refused SECRET_IN_BODY"})
+                return
+            if MODE == "payg_billing_throttle":
+                self.reply(429, {"code": "TooManyRequests", "message": "Slow down"}, {"Retry-After": "1800"})
+                return
+            if MODE == "payg_billing_paginated" and not parsed.query:
+                self.reply(200, {"items": [{"computedAmount": 0, "currency": "USD"}]}, {"opc-next-page": "+next/page="})
+                return
+            amount = 0 if MODE.startswith("payg") else 1.25
+            if (MODE == "payg_billing_paginated" and parsed.query == "page=%2Bnext%2Fpage%3D") or (
+                MODE == "payg_billing_after_launch" and instance
+            ):
+                amount = 0.0000001
+            self.reply(200, {"items": override("MOCK_BILLING", [{"computedAmount": amount, "currency": "USD"}])})
             return
         if self.path != "/20160918/instances":
             self.reply(404, {"code": "NotFound", "message": "Unexpected mock POST"})

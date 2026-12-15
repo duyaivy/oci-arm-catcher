@@ -10,7 +10,7 @@ use oci_arm_catcher_core::{Client, Error, Instance, LaunchDetails, Plan, RetryRe
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::guard::{self, CostRisk};
+use crate::guard::{self, CostRisk, Subscription};
 use crate::settings::{EnvFile, pick};
 use crate::state::{self, Pending, State, now, timestamp};
 use crate::ui::{identifier, safe_error};
@@ -73,19 +73,37 @@ struct Observed {
     time_created: Option<String>,
 }
 
-pub fn run(client: &Client, plan: &Plan, file: &EnvFile, dry_run: bool) -> Result<()> {
+#[derive(PartialEq, Eq)]
+pub enum Mode {
+    Run,
+    DryRun,
+    Resume,
+}
+
+pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<()> {
     let options = Options::load(file)?;
     let plan_errors = guard::validate_request(plan, options.count);
-    if dry_run {
+    if mode == Mode::DryRun {
         plan_errors?;
+        let subscription = guard::subscription(client)?;
+        let time = now();
+        let billing = billing_sample(
+            client,
+            options.billing,
+            subscription == Subscription::Payg,
+            time,
+        )?;
+        check_charges(billing)?;
         for ad in &plan.availability_domains {
             let mut details = plan.details.clone();
             details.availability_domain.clone_from(ad);
             let usage = guard::preflight(client, &details, &options.os_version, options.count)?;
             log(&format!(
-                "dry_run=passed ad={} {}",
+                "dry_run=passed ad={} subscription={} {}. Billing: {}",
                 identifier(ad),
-                usage.describe()
+                subscription.label(),
+                usage.describe(),
+                billing_summary(options.billing, billing, time)
             ));
         }
         return Ok(());
@@ -97,6 +115,12 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, dry_run: bool) -> Resul
     let path = dir.join("hunt.json");
     let binding = binding(client, plan, &options)?;
     let current = state::read::<State>(&path)?;
+    if mode == Mode::Resume {
+        plan_errors?;
+        let mut journal = current.context("no hunt journal to resume")?;
+        verify_binding(&journal, &binding)?;
+        return resume(client, plan, &options, &path, &mut journal);
+    }
     let mut journal = current.unwrap_or_else(|| {
         let mut s = State::new(binding.clone(), now());
         log(&format!("state=started region={}", client.region()));
@@ -112,15 +136,12 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, dry_run: bool) -> Resul
         );
         s
     });
-    ensure!(
-        journal.version == 1 && journal.binding == binding,
-        "configuration differs from the existing hunt; preserve state and reconcile OCI before starting a new run"
-    );
+    verify_binding(&journal, &binding)?;
     if let Some(ended) = &journal.ended {
         log(&format!("terminal={ended} attempts={}", journal.attempts));
         ensure!(
             !matches!(ended.as_str(), "fatal" | "cost_risk"),
-            "hunt requires operator intervention"
+            "hunt requires operator intervention; see the deployment runbook for journal recovery"
         );
         return Ok(());
     }
@@ -130,18 +151,94 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, dry_run: bool) -> Resul
         if journal.ended.is_some() {
             return result;
         }
-        let mut terminal = "fatal";
-        let mut status = "error";
-        if error.downcast_ref::<CostRisk>().is_some() {
-            terminal = "cost_risk";
-            status = "needs_approval";
-        }
+        let terminal = if error.downcast_ref::<CostRisk>().is_some() {
+            "cost_risk"
+        } else {
+            "fatal"
+        };
         let reason = safe_error(error);
-        journal.notice(status, "OCI hunt stopped", reason.clone());
+        let summary = format!(
+            "{reason}. Subscription: {}. Last verified quota: {}. Billing: {}. Existing OCI resources stay under OCI lifecycle management.",
+            journal.subscription.as_deref().unwrap_or("unverified"),
+            journal.allowance.as_deref().unwrap_or("usage unverified"),
+            billing_summary(options.billing, journal.billing_usd, journal.last_billing)
+        );
+        journal.notice("error", "OCI hunt stopped", summary.clone());
         finish(&path, &mut journal, terminal)?;
-        log(&format!("reason={reason}"));
+        log(&format!("reason={summary}"));
     }
     result
+}
+
+fn verify_binding(journal: &State, binding: &str) -> Result<()> {
+    ensure!(
+        journal.version == 1 && journal.binding == binding,
+        "configuration differs from the existing hunt; preserve state and reconcile OCI before starting a new run"
+    );
+    Ok(())
+}
+
+fn resume(
+    client: &Client,
+    plan: &Plan,
+    options: &Options,
+    path: &Path,
+    s: &mut State,
+) -> Result<()> {
+    ensure!(
+        s.ended.as_deref() == Some("cost_risk"),
+        "resume requires a cost_risk journal"
+    );
+    let time = now();
+    ensure!(
+        time >= s.started && time >= s.next,
+        "wait for the persisted retry hold and verify the system clock"
+    );
+    let subscription = guard::subscription(client)?;
+    let required = subscription == Subscription::Payg || s.billing_usd.is_some_and(|usd| usd > 0.0);
+    // Recovery with a configured monitor requires a usable fresh sample even on Free Tier.
+    let billing = billing_sample(client, options.billing, required || options.billing, time)?;
+    check_charges(billing)?;
+
+    let (details, _) = launch_details(plan, options, s)?;
+    let found =
+        s.ready == s.instances.len() && lookup(client, &details, s.pending.as_ref())?.is_some();
+    if !found && s.ready == s.instances.len() {
+        ensure!(
+            s.attempts < plan.max_attempts.unwrap_or(2016),
+            "the journal has reached its attempt limit"
+        );
+    }
+    let remaining = options
+        .count
+        .saturating_sub(s.instances.len() as u64 + u64::from(found));
+    let usage = guard::preflight(client, &details, &options.os_version, remaining)?;
+    if remaining > 0 && s.ready == s.instances.len() && !found {
+        ensure!(
+            can_replay(s.pending.as_ref(), now()),
+            "OCI retry token is near expiry; reconcile the pending launch manually"
+        );
+    }
+
+    let verified_at = now();
+    if verified_at >= deadline(s, options) {
+        s.resumed_at = Some(verified_at);
+    }
+    s.subscription = Some(subscription.label().into());
+    s.allowance = Some(usage.describe());
+    s.billing_usd = billing;
+    s.last_billing = if options.billing { time } else { 0 };
+    s.ended = None;
+    s.notice("info", "OCI hunt cleared to resume", format!(
+        "Subscription: {}. {}. Billing: {}. Start the hunt service to continue with the existing journal.",
+        subscription.label(), usage.describe(), billing_summary(options.billing, billing, time)
+    ));
+    state::write(path, s)?;
+    log(&format!(
+        "state=resume_ready subscription={}",
+        subscription.label()
+    ));
+    Ok(())
 }
 
 fn binding(client: &Client, plan: &Plan, options: &Options) -> Result<String> {
@@ -168,8 +265,14 @@ fn sha256_hex(payload: &[u8]) -> String {
         .collect()
 }
 
+fn deadline(s: &State, options: &Options) -> u64 {
+    s.resumed_at
+        .unwrap_or(s.started)
+        .saturating_add(options.runtime)
+}
+
 fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut State) -> Result<()> {
-    let deadline = s.started.saturating_add(options.runtime);
+    let deadline = deadline(s, options);
     loop {
         let time = now();
         ensure!(
@@ -203,11 +306,39 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
         }
         if time < s.next {
             if time.saturating_sub(s.last_report) >= DAY {
-                report(s, path, time)?;
+                report(s, path, time, options.billing)?;
             }
             std::thread::sleep(Duration::from_secs(
                 (s.next - time).min(deadline - time).min(1),
             ));
+            continue;
+        }
+
+        let interval = plan.interval.as_secs();
+        let verified = (|| {
+            let subscription = match guard::subscription(client) {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    s.subscription = None;
+                    return Err(error);
+                }
+            };
+            s.subscription = Some(subscription.label().into());
+            let required = subscription == Subscription::Payg;
+            if required
+                || !options.billing
+                || s.last_billing == 0
+                || time.saturating_sub(s.last_billing) >= DAY
+            {
+                s.billing_usd = None;
+                s.last_billing = 0;
+                s.billing_usd = billing_sample(client, options.billing, required, time)?;
+                s.last_billing = if options.billing { time } else { 0 };
+                check_charges(s.billing_usd)?;
+            }
+            Ok(())
+        })();
+        if !check_guard(s, path, verified, interval)? {
             continue;
         }
 
@@ -252,20 +383,15 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
                 }
                 _ => bail!("OCI accepted an instance that is neither RUNNING nor progressing"),
             }
-            state::write(path, s)?;
+            if time.saturating_sub(s.last_report) >= DAY {
+                report(s, path, time, options.billing)?;
+            } else {
+                state::write(path, s)?;
+            }
             continue;
         }
 
-        let mut details = plan.details.clone();
-        if options.count > 1 {
-            details.display_name = format!("{}-{}", details.display_name, index + 1);
-        }
-        let ad = s.pending.as_ref().map_or(s.ad, |p| p.ad);
-        details.availability_domain = plan
-            .availability_domains
-            .get(ad)
-            .context("invalid persisted AD")?
-            .clone();
+        let (details, ad) = launch_details(plan, options, s)?;
         let existing = match lookup(client, &details, s.pending.as_ref()) {
             Ok(instance) => instance,
             Err(error) => {
@@ -285,45 +411,18 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             can_replay(s.pending.as_ref(), now()),
             "OCI retry token is near expiry or the clock moved backwards; reconcile the pending launch manually"
         );
-        let verified = match guard::preflight(
+        let verified = guard::preflight(
             client,
             &details,
             &options.os_version,
             options.count - s.ready as u64,
-        ) {
-            Ok(usage) => usage,
-            Err(error) => {
-                // An unavailable cost guard can retry an explicit 429 only, without submitting.
-                if error.downcast_ref::<Error>().is_some_and(|err| {
-                    matches!(catcher::classify(err), Some(RetryReason::Throttled))
-                }) {
-                    read_failed(s, path, error, plan.interval.as_secs())?;
-                    continue;
-                }
-                let reason = safe_error(&error);
-                log(&format!("phase=cost_preflight {reason}"));
-                if error.downcast_ref::<Error>().is_some_and(
-                    |err| matches!(err, Error::Api(api) if matches!(api.status, 401 | 403)),
-                ) {
-                    return Err(error);
-                }
-                return Err(error.context(CostRisk(
-                    "Always Free verification failed; review OCI limits, subscription and image",
-                )));
-            }
-        };
-        s.allowance = Some(verified.describe());
-        if options.billing && (s.last_billing == 0 || time.saturating_sub(s.last_billing) >= DAY) {
-            check_billing(client, s, path, time, plan.interval.as_secs())?;
-            if s.ended.is_some() {
-                return Err(CostRisk("OCI billing reported a positive charge").into());
-            }
-            if s.next > now() {
-                continue;
-            }
+        )
+        .map(|usage| s.allowance = Some(usage.describe()));
+        if !check_guard(s, path, verified, interval)? {
+            continue;
         }
         if time.saturating_sub(s.last_report) >= DAY {
-            report(s, path, time)?;
+            report(s, path, time, options.billing)?;
         }
         let submitted = now();
         if submitted >= deadline || STOP.load(Ordering::Relaxed) {
@@ -391,54 +490,101 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
     }
 }
 
-fn check_billing(
-    client: &Client,
-    s: &mut State,
-    path: &Path,
-    time: u64,
-    interval: u64,
-) -> Result<()> {
-    s.last_billing = time;
-    s.billing_usd = match guard::costs(client, time) {
-        Ok(cost) => cost,
-        Err(error) => {
-            log(&format!("phase=billing {}", safe_error(&error)));
-            if error
-                .downcast_ref::<Error>()
-                .is_some_and(|e| matches!(e, Error::Api(api) if api.status == 429))
-            {
-                s.billing_usd = None;
-                read_failed(s, path, error, interval)?;
-            }
-            None
-        }
-    };
-    if let Some(amount) = s.billing_usd.filter(|amount| *amount > 0.0) {
-        s.notice(
-            "error",
-            "OCI billing recorded charges",
-            format!("USD {amount:.6} (last two complete UTC days)"),
-        );
-        return finish(path, s, "cost_risk");
+fn launch_details(plan: &Plan, options: &Options, s: &State) -> Result<(LaunchDetails, usize)> {
+    let mut details = plan.details.clone();
+    if options.count > 1 {
+        details.display_name = format!("{}-{}", details.display_name, s.ready + 1);
     }
-    state::write(path, s)
+    let ad = s.pending.as_ref().map_or(s.ad, |p| p.ad);
+    details.availability_domain = plan
+        .availability_domains
+        .get(ad)
+        .context("invalid persisted AD")?
+        .clone();
+    Ok((details, ad))
 }
 
-fn report(s: &mut State, path: &Path, time: u64) -> Result<()> {
-    s.last_report = time;
-    let billing = s.billing_usd.map_or_else(
-        || "Unavailable or disabled".into(),
-        |amount| {
-            format!(
-                "USD {amount:.6} (sample taken {} for the preceding two complete UTC days)",
-                timestamp(s.last_billing)
-            )
-        },
+fn billing_sample(
+    client: &Client,
+    enabled: bool,
+    required: bool,
+    time: u64,
+) -> Result<Option<f64>> {
+    ensure!(
+        enabled || !required,
+        CostRisk("billing verification requires BILLING_MONITOR_ENABLED=true")
     );
+    if !enabled {
+        return Ok(None);
+    }
+    match guard::costs(client, time) {
+        Ok(Some(cost)) => Ok(Some(cost)),
+        Ok(None) if required => {
+            Err(CostRisk("OCI billing did not return usable actual USD cost data").into())
+        }
+        Err(error) if !required && !is_throttled(&error) => {
+            log(&format!("phase=billing {}", safe_error(&error)));
+            Ok(None)
+        }
+        Err(error) if is_throttled(&error) => Err(error),
+        Err(error) => Err(error.context(CostRisk("OCI billing verification failed"))),
+        Ok(None) => Ok(None),
+    }
+}
+
+fn check_charges(billing: Option<f64>) -> Result<()> {
+    if let Some(usd) = billing.filter(|usd| *usd > 0.0) {
+        return Err(
+            anyhow::Error::new(CostRisk("OCI billing reported a positive charge")).context(
+                format!("OCI billing reported an actual charge of USD {usd}"),
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn is_throttled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Error>()
+        .is_some_and(|err| catcher::classify(err) == Some(RetryReason::Throttled))
+}
+
+fn check_guard(s: &mut State, path: &Path, result: Result<()>, interval: u64) -> Result<bool> {
+    let Err(error) = result else { return Ok(true) };
+    if is_throttled(&error) {
+        read_failed(s, path, error, interval)?;
+        return Ok(false);
+    }
+    if error.downcast_ref::<CostRisk>().is_some()
+        || error
+            .downcast_ref::<Error>()
+            .is_some_and(|err| matches!(err, Error::Api(api) if matches!(api.status, 401 | 403)))
+    {
+        return Err(error);
+    }
+    Err(error.context(CostRisk("OCI Always Free preflight could not be verified")))
+}
+
+fn billing_summary(enabled: bool, usd: Option<f64>, time: u64) -> String {
+    match (enabled, usd) {
+        (false, _) => "disabled".into(),
+        (true, None) => "unavailable".into(),
+        (true, Some(amount)) => format!(
+            "USD {amount} actual cost observed at {} ({})",
+            timestamp(time),
+            guard::COST_WINDOW
+        ),
+    }
+}
+
+fn report(s: &mut State, path: &Path, time: u64, billing_enabled: bool) -> Result<()> {
+    s.last_report = time;
     s.notice("info", "OCI hunt daily report", format!(
-        "Attempts: {}. Capacity errors: {}. Rate limits: {}. Elapsed: {}s. Next OCI work: {}. Last verified: {}. Billing: {}. State: {}.",
+        "Attempts: {}. Capacity errors: {}. Rate limits: {}. Elapsed: {}s. Next OCI work: {}. Subscription: {}. Quota: {}. Billing: {}. State: {}.",
         s.attempts, s.capacity, s.throttles, time - s.started, timestamp(s.next),
-        s.allowance.as_deref().unwrap_or("resource usage pending"), billing,
+        s.subscription.as_deref().unwrap_or("unverified"),
+        s.allowance.as_deref().unwrap_or("resource usage pending"),
+        billing_summary(billing_enabled, s.billing_usd, s.last_billing),
         if s.ready < s.instances.len() { "waiting for RUNNING" } else { "trying to allocate" }
     ));
     state::write(path, s)
@@ -684,7 +830,7 @@ fn success(
     completed: bool,
 ) -> String {
     format!(
-        "Region: {}. Name: {}. Instance OCID: {}. OCPU: {}. RAM: {} GB. Boot: {} GB. OS: Ubuntu {} ARM64. Public IP: {}. Attempts: {}. Elapsed: {}s. OCI state: RUNNING. OCI timeCreated: {}. Verified: {}. Hunt: {}.",
+        "Region: {}. Name: {}. Instance OCID: {}. OCPU: {}. RAM: {} GB. Boot: {} GB. OS: Ubuntu {} ARM64. Public IP: {}. Attempts: {}. Elapsed: {}s. OCI state: RUNNING. OCI timeCreated: {}. Verified: {}. Subscription: {}. Quota: {}. Billing: {}. Hunt: {}.",
         client.region(),
         instance
             .instance
@@ -703,6 +849,9 @@ fn success(
         now().saturating_sub(s.started),
         instance.time_created.as_deref().unwrap_or("unknown"),
         timestamp(now()),
+        s.subscription.as_deref().unwrap_or("unverified"),
+        s.allowance.as_deref().unwrap_or("no allocation required"),
+        billing_summary(options.billing, s.billing_usd, s.last_billing),
         if completed {
             "completed"
         } else {

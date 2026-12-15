@@ -1,6 +1,6 @@
 # Cấu hình biến môi trường OCI ARM Catcher
 
-Hướng dẫn này dùng Oracle Cloud Free Tier ở Singapore với MacBook ARM64 hoặc Ubuntu 24.04. Chọn public hoặc private subnet theo cách bạn truy cập instance. Thực hiện trong thư mục `oci-arm-catcher/` của repository. Phần tạo user dịch vụ, cài binary, IAM và systemd nằm trong [runbook triển khai](README.md).
+Hướng dẫn này áp dụng cho Oracle Cloud Free Tier và PAYG trong home region của tenancy. Các ví dụ dùng Singapore với MacBook ARM64 hoặc Ubuntu 24.04. Chọn public hoặc private subnet theo cách bạn truy cập instance. Thực hiện trong thư mục `oci-arm-catcher/` của repository. [Runbook triển khai và IAM](README.md)
 
 ## 1. Tạo file cấu hình
 
@@ -14,6 +14,8 @@ Các giá trị mặc định là `REGION=ap-singapore-1`, `SHAPE=VM.Standard.A1
 
 ## 2. Lấy dữ liệu từ Oracle
 
+Giữ `OCPUS=1`, `MEMORY_GB=6`, `BOOT_VOLUME_GB=50` và `INSTANCE_COUNT=1` khi phục hồi hunt hiện tại. Có thể đặt `OCPUS=2` và `MEMORY_GB=12` cho hunt sau khi còn đủ quota. Việc thay cấu hình đích cần đối chiếu journal và OCI trước khi mở hunt mới. Catcher cộng usage của root compartment qua các AD trong home region. Tổng sau cấp phát phải trong trần 2 A1 OCPU, 12 GB RAM và 100 GB boot + block.
+
 | Biến | Cách lấy |
 | --- | --- |
 | `COMPARTMENT_ID` | Trong Console, vào **Identity & Security → Compartments**, chọn compartment sẽ chứa VPS rồi copy OCID dạng `ocid1.compartment…`. |
@@ -24,7 +26,7 @@ Các giá trị mặc định là `REGION=ap-singapore-1`, `SHAPE=VM.Standard.A1
 
 [Tìm OCID trong Console](https://docs.oracle.com/en-us/iaas/Content/GSG/Tasks/contactingsupport_topic-Locating_Oracle_Cloud_Infrastructure_IDs.htm) · [Ubuntu 24.04 Platform Images](https://docs.oracle.com/en-us/iaas/images/ubuntu-2404/index.htm) · [Mô hình subnet của OCI](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/models/oci.core.models.Subnet.html)
 
-Oracle công bố địa chỉ Public IPv4 của OCI không có phí riêng. Catcher dùng cấp phát ephemeral khi launch và tiếp tục kiểm tra Free Tier, home region cùng quota trước mỗi lần cấp phát. Lưu lượng outbound có hạn mức riêng 10 TB/tháng. Nếu cần kết nối Internet trực tiếp, dùng Internet Gateway, route và quy tắc ingress phù hợp trong VCN. [OCI Public IPs](https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/managingpublicIPs.htm) · [Hướng dẫn VCN của Oracle](https://blogs.oracle.com/developers/setting-up-a-virtual-cloud-network-vcn-in-oci) · [Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+Oracle công bố địa chỉ Public IPv4 của OCI không có phí riêng. Catcher cấp IPv4 ephemeral khi launch sau khi xác minh subscription, home region, subnet và quota. Lưu lượng outbound có hạn mức riêng 10 TB/tháng. Nếu cần kết nối Internet trực tiếp, dùng Internet Gateway, route và quy tắc ingress phù hợp trong VCN. [OCI Public IPs](https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/managingpublicIPs.htm) · [Hướng dẫn VCN của Oracle](https://blogs.oracle.com/developers/setting-up-a-virtual-cloud-network-vcn-in-oci) · [Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 
 ## 3. Chuẩn bị API signing key và SSH key
 
@@ -77,7 +79,9 @@ sudo -u oci-arm-catcher /usr/local/bin/oci-arm-catcher \
   --oci-config /etc/oci-arm-catcher/oci.config dry-run
 ```
 
-Dry-run chỉ đọc OCI để kiểm tra profile, region, subscription, image, subnet và hạn mức. `BILLING_MONITOR_ENABLED=false` giữ truy vấn Usage API tùy chọn ở trạng thái tắt. Bật nó sau khi đã cấp quyền đọc dữ liệu chi phí và cần cảnh báo chi phí ghi nhận.
+Dry-run chỉ đọc OCI để kiểm tra profile, home region, subscription, image, subnet, hạn mức và billing nếu bật. OCI OSP phải xác nhận một subscription duy nhất ở trạng thái `FREE_TIER/PROMO` hoặc `PAYG/UPGRADED`. Trên PAYG, đặt `BILLING_MONITOR_ENABLED=true` và cấp IAM `Allow group Catcher to read usage-report in tenancy`. Dữ liệu thực tế USD phải xác minh được với cùng profile mà systemd dùng. Trên Free Tier, monitor là tùy chọn vì tenancy có thể chưa có dữ liệu Cost Analysis. [Mô hình OSP SubscriptionSummary](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html) · [IAM Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm#Required_IAM_Policy)
+
+Nếu gặp dữ liệu chi phí trống, lỗi quyền đọc hoặc tiền tệ khác USD sau nâng cấp, giữ hunt ở trạng thái dừng cho tới khi Cost Analysis trả dữ liệu dùng được. Chi phí USD dương làm dừng cấp phát và đưa cảnh báo vào hàng đợi Discord. Chi phí có thể được OCI ghi nhận trễ tới 48 giờ. Dịch vụ hunt không quản lý vòng đời của VPS đã tạo. [Phục hồi journal sau khi nâng cấp](README.md#6-cập-nhật-rollback-và-phục-hồi) · [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
 
 ## 5. Discord Notify MCP
 

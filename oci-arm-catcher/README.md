@@ -2,7 +2,7 @@
 
 # oci-arm-catcher
 
-[![CI](https://img.shields.io/github/actions/workflow/status/deeplabua/oci-arm-catcher/ci.yml?branch=main&logo=github&label=CI)](https://github.com/deeplabua/oci-arm-catcher/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/duyaivy/oci-arm-catcher/ci.yml?branch=main&logo=github&label=CI)](https://github.com/duyaivy/oci-arm-catcher/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/oci-arm-catcher?label=crates.io&color=e37933)](https://crates.io/crates/oci-arm-catcher)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/deeplabua/oci-arm-catcher?style=flat&logo=github&label=Star)](https://github.com/deeplabua/oci-arm-catcher/stargazers)
@@ -46,6 +46,10 @@ Build this checkout with Rust 1.92 or newer and a C toolchain. The binary uses y
 
 The default request is one `VM.Standard.A1.Flex` instance without a public IPv4 address, with 1 OCPU, 6 GB RAM, a 50 GB boot volume and a standard Ubuntu 24.04 ARM64 image. Either a public or private subnet works with `ASSIGN_PUBLIC_IP=false`. Set it to `true` to request an ephemeral public IPv4 on a public IPv4 subnet. Oracle documents no separate charge for the address. Outbound traffic has a separate 10 TB/month Always Free allowance. [OCI public IPs](https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/assign-public-ip-instance-launch.htm) · [OCI VCN pricing guidance](https://blogs.oracle.com/developers/setting-up-a-virtual-cloud-network-vcn-in-oci) · [Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm#OutboundDataTransfer)
 
+Catcher accepts one verified OSP subscription in the home region, `FREE_TIER/PROMO` or `PAYG/UPGRADED`. It checks root-compartment usage across home-region availability domains and enforces ceilings of 2 A1 OCPUs, 12 GB RAM and 100 GB of combined boot and block storage. Oracle lists 1,500 OCPU-hours and 9,000 GB-hours of A1 memory per month and 200 GB of eligible storage. To use 2 OCPUs and 12 GB RAM in a future hunt, set `OCPUS=2` and `MEMORY_GB=12` in its env file. Plan changes require reconciling an existing journal first. [OSP subscription model](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html) · [Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+
+PAYG requires `BILLING_MONITOR_ENABLED=true` and usable actual USD cost data from OCI Cost Analysis before each submission. Empty or unreadable results block PAYG. A positive USD amount stops the hunt, records `cost_risk` and queues a Discord alert for the notification timer. Existing instances and volumes remain in service. Oracle Cost Analysis can lag up to 48 hours. The monitor runs during the hunt and the OCI Budget continues to alert independently after the hunt ends. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm) · [OCI Budgets](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
+
 ### macOS ARM64
 
 Run these commands from `oci-arm-catcher/`. If you already have a settings file, use its path in the commands. Set `SSH_KEY_FILE` to your SSH public key and use the OCI region in your existing profile. The default state path is `~/Library/Application Support/oci-arm-catcher`. [Configuration guide](deploy/ENV_SETUP.md)
@@ -58,11 +62,13 @@ cargo build --release --locked
 ./target/release/oci-arm-catcher --env-file catcher.env check-notify
 ```
 
-`check-notify` needs a Discord Notify bearer and validates the tool inputs and the `custom` thread without posting a message. `dry-run` verifies the subscription, home region, subnet, platform image and quotas with read-only OCI requests.
+`check-notify` needs a Discord Notify bearer and validates the tool inputs and the `custom` thread without posting a message. `dry-run` uses read-only OCI requests to verify subscription, home region, subnet, platform image, quotas and billing when enabled.
 
 ### Ubuntu VPS
 
 Follow the runbook to install the binary, credentials and systemd units, then enable the provisioner and the separate notification timer. The default hunt runs for up to seven days or 2,016 attempts, with 300 seconds between capacity retries. [Ubuntu systemd runbook](deploy/README.md)
+
+For an existing Ubuntu 24.04 VPS, follow the update procedure for a single-job build and use `resume` to recheck a `cost_risk` journal after the PAYG upgrade. Recovery retains the existing journal, pending request and Discord delivery cursor. [Update and recovery](deploy/README.md#6-cập-nhật-rollback-và-phục-hồi)
 
 HTTP 429 uses a 15/30/60/120 minute exponential hold with positive jitter, extended by `Retry-After` when applicable. The fifth consecutive 429 stops provisioning. After a timeout or ambiguous server reply, the journal keeps the same request and token, reconciles OCI instances first, and stops near token expiry. The terminal journal prevents automatic reallocation after reboot. Read the [source review](AUDIT.md) for findings and verification limits.
 
@@ -117,7 +123,7 @@ Use the systemd journal in the `oci-arm-catcher` namespace. Logs report OCI requ
 
 ## Development & tests
 
-The core crate handles signing, HTTP transport and OCI response classification. The CLI owns the persistent hunt, Free Tier guard and Discord outbox. The integration fixture uses Python 3 and local loopback only.
+The core crate handles signing, HTTP transport and OCI response classification. The CLI owns the persistent hunt, Always Free guard and Discord outbox. The integration fixture uses Python 3 and local loopback only.
 
 ```bash
 cargo fmt --all

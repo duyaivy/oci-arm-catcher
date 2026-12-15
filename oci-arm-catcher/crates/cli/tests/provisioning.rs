@@ -37,6 +37,8 @@ impl Fixture {
                 .env("MOCK_MODE", mode)
                 .env("MOCK_FAILS", "1")
                 .env("MOCK_TRACE", trace)
+                .env("MOCK_SUBSCRIPTIONS", dir.path().join("subscriptions.json"))
+                .env("MOCK_BILLING", dir.path().join("billing.json"))
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -104,12 +106,22 @@ impl Fixture {
     }
 
     fn posts(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|row| row["path"] == "/20160918/instances" && row["method"] == "POST")
+            .collect()
+    }
+
+    fn requests(&self) -> Vec<Value> {
         fs::read_to_string(self.dir.path().join("requests.jsonl"))
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|row| row["path"] == "/20160918/instances" && row["method"] == "POST")
             .collect()
+    }
+
+    fn mock(&self, filename: &str, payload: &Value) {
+        fs::write(self.dir.path().join(filename), payload.to_string()).unwrap();
     }
 
     fn append(&self, settings: &str) {
@@ -306,4 +318,284 @@ fn time_attempt_limits_and_posted_cost_are_terminal() {
         assert_eq!(f.snapshot().unwrap()["ended"], reason);
         assert_eq!(f.posts().len(), usize::from(reason != "cost_risk"));
     }
+}
+
+#[test]
+fn payg_dry_run_and_launch_verify_billing_and_support_two_ocpus() {
+    let f = Fixture::new("payg");
+    f.append("BILLING_MONITOR_ENABLED=true\nOCPUS=2\nMEMORY_GB=12\n");
+    let dry = f.run("dry-run");
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("PAYG/UPGRADED"));
+    assert!(f.snapshot().is_none());
+    assert!(f.posts().is_empty());
+
+    let run = f.run("run");
+    assert!(run.status.success(), "{run:?}");
+    let posts = f.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["details"]["shape"], "VM.Standard.A1.Flex");
+    assert_eq!(posts[0]["details"]["shapeConfig"]["ocpus"], 2.0);
+    assert_eq!(posts[0]["details"]["shapeConfig"]["memoryInGBs"], 12.0);
+    assert_eq!(
+        posts[0]["details"]["sourceDetails"]["bootVolumeSizeInGBs"],
+        50
+    );
+    let s = f.snapshot().unwrap();
+    assert_eq!(s["subscription"], "PAYG/UPGRADED");
+    assert_eq!(s["billing_usd"], 0.0);
+    assert!(s["notices"].as_array().unwrap().iter().any(|n|
+        n["status"] == "completed" && n["summary"].as_str().unwrap().contains("USD 0")
+    ));
+    let usage = f
+        .requests()
+        .into_iter()
+        .find(|r| r["path"] == "/20200107/usage")
+        .unwrap();
+    assert_eq!(usage["details"]["queryType"], "COST");
+    assert_eq!(
+        usage["details"]["groupBy"],
+        serde_json::json!(["skuPartNumber", "currency"])
+    );
+}
+
+#[test]
+fn free_tier_still_launches_with_billing_disabled_or_unavailable() {
+    for enabled in [false, true] {
+        let f = Fixture::new("success");
+        f.mock("billing.json", &serde_json::json!([]));
+        if enabled {
+            f.append("BILLING_MONITOR_ENABLED=true\n");
+        }
+        assert!(f.run("run").status.success());
+        let state = f.snapshot().unwrap();
+        assert_eq!(state["subscription"], "FREE_TIER/PROMO");
+        assert!(state["billing_usd"].is_null());
+        assert_eq!(
+            f.requests().iter().any(|r| r["path"] == "/20200107/usage"),
+            enabled
+        );
+        assert_eq!(f.posts().len(), 1);
+        assert_eq!(f.posts()[0]["details"]["shapeConfig"]["ocpus"], 1.0);
+        assert_eq!(f.posts()[0]["details"]["shapeConfig"]["memoryInGBs"], 6.0);
+    }
+}
+
+#[test]
+fn invalid_subscription_pairs_fail_closed() {
+    for subscriptions in [
+        serde_json::json!([{"planType":"PAYG","upgradeState":"SUBMITTED"}]),
+        serde_json::json!([{"planType":"PAYG","upgradeState":"ERROR"}]),
+        serde_json::json!([{"planType":"PAYG"}]),
+        serde_json::json!([{"planType":"PAY_AS_YOU_GO","upgradeState":"UPGRADED"}]),
+        serde_json::json!([{"planType":"FREE_TIER","upgradeState":"UPGRADED"}]),
+        serde_json::json!([{"planType":"FREE_TIER","upgradeState":"PROMO"},
+                           {"planType":"PAYG","upgradeState":"UPGRADED"}]),
+        serde_json::json!([]),
+    ] {
+        let f = Fixture::new("payg");
+        f.mock("subscriptions.json", &subscriptions);
+        f.append("BILLING_MONITOR_ENABLED=true\n");
+        assert!(!f.run("run").status.success(), "{subscriptions}");
+        assert_eq!(f.snapshot().unwrap()["ended"], "cost_risk");
+        assert!(f.posts().is_empty());
+    }
+}
+
+#[test]
+fn payg_service_limits_cannot_expand_tenancy_ceilings() {
+    for mode in [
+        "payg_core_quota",
+        "payg_memory_quota",
+        "payg_storage_quota",
+        "payg_target_quota",
+    ] {
+        let f = Fixture::new(mode);
+        f.append("BILLING_MONITOR_ENABLED=true\nCOMPARTMENT_ID=ocid1.compartment.oc1..target\n");
+        assert!(!f.run("dry-run").status.success(), "{mode}");
+        assert!(!f.run("run").status.success(), "{mode}");
+        assert_eq!(f.snapshot().unwrap()["ended"], "cost_risk", "{mode}");
+        assert!(f.posts().is_empty(), "{mode}");
+    }
+}
+
+#[test]
+fn payg_unavailable_billing_blocks_dry_run_and_launch() {
+    for (mode, settings, data) in [
+        (
+            "payg",
+            "",
+            serde_json::json!([{"currency":"USD","computedAmount":0}]),
+        ),
+        (
+            "payg",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([]),
+        ),
+        (
+            "payg",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([{"computedAmount":0}]),
+        ),
+        (
+            "payg",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([{"currency":"EUR","computedAmount":0}]),
+        ),
+        (
+            "payg",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([{"currency":"USD","computedAmount":0,"isForecast":true}]),
+        ),
+        (
+            "payg",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([{"currency":"USD","computedAmount":-1}]),
+        ),
+        (
+            "payg_billing_forbidden",
+            "BILLING_MONITOR_ENABLED=true\n",
+            serde_json::json!([]),
+        ),
+    ] {
+        let f = Fixture::new(mode);
+        f.mock("billing.json", &data);
+        f.append(settings);
+        assert!(!f.run("dry-run").status.success(), "{mode}: {data}");
+        assert!(f.snapshot().is_none());
+        let run = f.run("run");
+        assert!(!run.status.success(), "{mode}: {data}");
+        assert!(!String::from_utf8_lossy(&run.stdout).contains("SECRET_IN_BODY"));
+        let s = f.snapshot().unwrap();
+        assert_eq!(s["ended"], "cost_risk");
+        assert!(s["billing_usd"].is_null());
+        assert!(f.posts().is_empty());
+        assert!(
+            s["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["status"] == "error")
+        );
+    }
+}
+
+#[test]
+fn payg_billing_throttle_holds_without_submitting() {
+    let f = Fixture::new("payg_billing_throttle");
+    f.append("BILLING_MONITOR_ENABLED=true\n");
+    let mut child = f.command("run").stdout(Stdio::null()).spawn().unwrap();
+    let s = f.wait_state(|s| s["throttles"] == 1);
+    Fixture::stop_child(&mut child);
+    assert!(s["next"].as_u64().unwrap() >= s["started"].as_u64().unwrap() + 1800);
+    assert!(s["billing_usd"].is_null());
+    assert!(f.posts().is_empty());
+}
+
+#[test]
+fn payg_positive_cost_on_later_page_or_after_launch_stops_hunt() {
+    for (mode, launched) in [
+        ("payg_billing_paginated", false),
+        ("payg_billing_after_launch", true),
+    ] {
+        let f = Fixture::new(mode);
+        f.append("BILLING_MONITOR_ENABLED=true\n");
+        let output = f.run("run");
+        assert!(!output.status.success(), "{mode}: {output:?}");
+        let s = f.snapshot().unwrap();
+        assert_eq!(s["ended"], "cost_risk");
+        assert_eq!(s["billing_usd"], 0.0000001);
+        assert_eq!(
+            s["instances"].as_array().unwrap().len(),
+            usize::from(launched)
+        );
+        assert_eq!(f.posts().len(), usize::from(launched));
+        let notice = s["notices"].as_array().unwrap().last().unwrap();
+        assert_eq!(notice["status"], "error");
+        let summary = notice["summary"].as_str().unwrap();
+        assert!(summary.contains("USD 0.0000001"), "{summary}");
+        assert!(summary.contains("Existing OCI resources"), "{summary}");
+        assert!(f.requests().iter().all(|r| r["method"] != "DELETE"));
+        assert!(!f.run("resume").status.success());
+        assert_eq!(f.snapshot().unwrap(), s);
+    }
+}
+
+#[test]
+fn resume_preserves_legacy_journal_token_and_notification_cursor() {
+    let f = Fixture::new("paid");
+    f.append("BILLING_MONITOR_ENABLED=true\n");
+    assert!(!f.run("run").status.success());
+    let mut legacy = f.snapshot().unwrap();
+    assert_eq!(legacy["ended"], "cost_risk");
+    legacy.as_object_mut().unwrap().remove("subscription");
+    let original_start = legacy["started"].as_u64().unwrap();
+    legacy["started"] = (original_start - 60).into();
+    legacy["next"] = legacy["started"].clone();
+    legacy["pending"] =
+        serde_json::json!({"token":"original-token","ad":0,"started":legacy["started"]});
+    legacy["attempts"] = 1.into();
+    legacy["last_report"] = 0.into();
+    let cursor = serde_json::json!({"run_id":legacy["run_id"],"offset":1});
+    f.mock("state/hunt.json", &legacy);
+    f.mock("state/notify.json", &cursor);
+    f.mock(
+        "subscriptions.json",
+        &serde_json::json!([{"planType":"PAYG","upgradeState":"UPGRADED"}]),
+    );
+    f.mock(
+        "billing.json",
+        &serde_json::json!([{"currency":"USD","computedAmount":0}]),
+    );
+
+    assert!(!f.run("run").status.success());
+    assert!(f.run("dry-run").status.success());
+    assert_eq!(f.snapshot().unwrap(), legacy);
+
+    let mut expired = legacy.clone();
+    expired["pending"]["started"] = (original_start - 86400).into();
+    f.mock("state/hunt.json", &expired);
+    assert!(!f.run("resume").status.success());
+    assert_eq!(f.snapshot().unwrap(), expired);
+    assert!(f.posts().is_empty());
+    f.mock("state/hunt.json", &legacy);
+
+    let output = f.run("resume");
+    assert!(output.status.success(), "{output:?}");
+    let resumed = f.snapshot().unwrap();
+    assert!(resumed["ended"].is_null());
+    assert!(resumed["resumed_at"].as_u64().unwrap() >= original_start);
+    for key in [
+        "run_id",
+        "started",
+        "next",
+        "attempts",
+        "pending",
+        "instances",
+        "last_report",
+    ] {
+        assert_eq!(resumed[key], legacy[key], "{key}");
+    }
+    assert!(
+        resumed["notices"]
+            .as_array()
+            .unwrap()
+            .starts_with(legacy["notices"].as_array().unwrap())
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("state/notify.json")).unwrap(),
+        cursor.to_string()
+    );
+    assert!(f.posts().is_empty());
+
+    let output = f.run("run");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(f.posts()[0]["token"], "original-token");
+    assert!(
+        f.snapshot().unwrap()["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["title"] == "OCI hunt daily report")
+    );
 }
