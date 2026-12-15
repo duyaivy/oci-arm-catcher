@@ -1,5 +1,9 @@
 //! Terminal output shared by interactive checks and the service.
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct OciOperation(pub &'static str);
+
 pub fn report_error(error: &anyhow::Error) {
     eprintln!("error: {}", safe_error(error));
 }
@@ -15,9 +19,13 @@ pub fn safe_error(error: &anyhow::Error) -> String {
             ),
             _ => "OCI transport, signing or response validation failed".into(),
         };
-        return match error.downcast_ref::<crate::guard::CostRisk>() {
-            Some(reason) => format!("{reason} ({detail})"),
-            None => detail,
+        let operation = error.downcast_ref::<OciOperation>();
+        let reason = error.downcast_ref::<crate::guard::CostRisk>();
+        return match (operation, reason) {
+            (Some(op), Some(reason)) => format!("{op}: {reason} ({detail})"),
+            (Some(op), None) => format!("{op}: {detail}"),
+            (None, Some(reason)) => format!("{reason} ({detail})"),
+            (None, None) => detail,
         };
     }
     error.to_string()

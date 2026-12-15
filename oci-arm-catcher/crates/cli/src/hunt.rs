@@ -10,10 +10,11 @@ use oci_arm_catcher_core::{Client, Error, Instance, LaunchDetails, Plan, RetryRe
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::guard::{self, CostRisk, Subscription};
+use crate::billing::{Monitor, Sample};
+use crate::guard::{self, CostRisk, PaygAttestation};
 use crate::settings::{EnvFile, pick};
-use crate::state::{self, Pending, State, now, timestamp};
-use crate::ui::{identifier, safe_error};
+use crate::state::{self, Pending, State, now, sha256_hex, timestamp};
+use crate::ui::{OciOperation, identifier, safe_error};
 
 const DAY: u64 = 86400;
 const RETRY_TOKEN_WINDOW: u64 = DAY - 60;
@@ -42,7 +43,8 @@ pub struct Options {
     count: u64,
     runtime: u64,
     os_version: String,
-    billing: bool,
+    billing: Option<Monitor>,
+    attestation: Option<PaygAttestation>,
 }
 
 impl Options {
@@ -51,7 +53,8 @@ impl Options {
             count: pick(None, file, "INSTANCE_COUNT")?.unwrap_or(1),
             runtime: pick(None, file, "MAX_RUNTIME_SECONDS")?.unwrap_or(7 * DAY),
             os_version: pick(None, file, "UBUNTU_VERSION")?.unwrap_or_else(|| "24.04".into()),
-            billing: pick(None, file, "BILLING_MONITOR_ENABLED")?.unwrap_or(false),
+            billing: Monitor::load(file)?,
+            attestation: PaygAttestation::load(file)?,
         };
         ensure!(result.runtime > 0, "MAX_RUNTIME_SECONDS must be positive");
         Ok(result)
@@ -85,25 +88,26 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<(
     let plan_errors = guard::validate_request(plan, options.count);
     if mode == Mode::DryRun {
         plan_errors?;
-        let subscription = guard::subscription(client)?;
         let time = now();
+        let subscription = guard::subscription(client, options.attestation.as_ref(), time)?;
         let billing = billing_sample(
             client,
-            options.billing,
-            subscription == Subscription::Payg,
+            options.billing.as_ref(),
+            subscription.requires_billing(),
             time,
         )?;
-        check_charges(billing)?;
+        check_charges(billing.as_ref())?;
         for ad in &plan.availability_domains {
             let mut details = plan.details.clone();
             details.availability_domain.clone_from(ad);
             let usage = guard::preflight(client, &details, &options.os_version, options.count)?;
+            verify_attestation_time(&options)?;
             log(&format!(
                 "dry_run=passed ad={} subscription={} {}. Billing: {}",
                 identifier(ad),
                 subscription.label(),
                 usage.describe(),
-                billing_summary(options.billing, billing, time)
+                billing_summary(options.billing.is_some(), billing.as_ref(), time)
             ));
         }
         return Ok(());
@@ -161,7 +165,11 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<(
             "{reason}. Subscription: {}. Last verified quota: {}. Billing: {}. Existing OCI resources stay under OCI lifecycle management.",
             journal.subscription.as_deref().unwrap_or("unverified"),
             journal.allowance.as_deref().unwrap_or("usage unverified"),
-            billing_summary(options.billing, journal.billing_usd, journal.last_billing)
+            billing_summary(
+                options.billing.is_some(),
+                journal.billing_sample.as_ref(),
+                journal.last_billing
+            )
         );
         journal.notice("error", "OCI hunt stopped", summary.clone());
         finish(&path, &mut journal, terminal)?;
@@ -194,11 +202,15 @@ fn resume(
         time >= s.started && time >= s.next,
         "wait for the persisted retry hold and verify the system clock"
     );
-    let subscription = guard::subscription(client)?;
-    let required = subscription == Subscription::Payg || s.billing_usd.is_some_and(|usd| usd > 0.0);
+    let subscription = guard::subscription(client, options.attestation.as_ref(), time)?;
+    let required = subscription.requires_billing()
+        || s.billing_usd.is_some_and(|usd| usd > 0.0)
+        || s.billing_sample.as_ref().is_some_and(Sample::has_charge);
     // Recovery with a configured monitor requires a usable fresh sample even on Free Tier.
-    let billing = billing_sample(client, options.billing, required || options.billing, time)?;
-    check_charges(billing)?;
+    let monitor = options.billing.as_ref();
+    verify_billing_policy(s, monitor)?;
+    let billing = billing_sample(client, monitor, required || monitor.is_some(), time)?;
+    check_charges(billing.as_ref())?;
 
     let (details, _) = launch_details(plan, options, s)?;
     let found =
@@ -220,18 +232,18 @@ fn resume(
         );
     }
 
+    verify_attestation_time(options)?;
     let verified_at = now();
     if verified_at >= deadline(s, options) {
         s.resumed_at = Some(verified_at);
     }
     s.subscription = Some(subscription.label().into());
     s.allowance = Some(usage.describe());
-    s.billing_usd = billing;
-    s.last_billing = if options.billing { time } else { 0 };
+    record_billing(s, monitor, billing, time);
     s.ended = None;
     s.notice("info", "OCI hunt cleared to resume", format!(
         "Subscription: {}. {}. Billing: {}. Start the hunt service to continue with the existing journal.",
-        subscription.label(), usage.describe(), billing_summary(options.billing, billing, time)
+        subscription.label(), usage.describe(), billing_summary(monitor.is_some(), s.billing_sample.as_ref(), time)
     ));
     state::write(path, s)?;
     log(&format!(
@@ -257,14 +269,6 @@ fn binding(client: &Client, plan: &Plan, options: &Options) -> Result<String> {
     Ok(sha256_hex(&payload))
 }
 
-fn sha256_hex(payload: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, payload)
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 fn deadline(s: &State, options: &Options) -> u64 {
     s.resumed_at
         .unwrap_or(s.started)
@@ -287,6 +291,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             ));
             return Ok(());
         }
+        verify_attestation_time(options)?;
         if s.ready as u64 >= options.count {
             return finish(path, s, "completed");
         }
@@ -306,7 +311,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
         }
         if time < s.next {
             if time.saturating_sub(s.last_report) >= DAY {
-                report(s, path, time, options.billing)?;
+                report(s, path, time, options.billing.is_some())?;
             }
             std::thread::sleep(Duration::from_secs(
                 (s.next - time).min(deadline - time).min(1),
@@ -316,7 +321,8 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
 
         let interval = plan.interval.as_secs();
         let verified = (|| {
-            let subscription = match guard::subscription(client) {
+            let subscription = match guard::subscription(client, options.attestation.as_ref(), time)
+            {
                 Ok(subscription) => subscription,
                 Err(error) => {
                     s.subscription = None;
@@ -324,17 +330,20 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
                 }
             };
             s.subscription = Some(subscription.label().into());
-            let required = subscription == Subscription::Payg;
+            let required = subscription.requires_billing();
+            let monitor = options.billing.as_ref();
+            verify_billing_policy(s, monitor)?;
             if required
-                || !options.billing
+                || monitor.is_none()
+                || s.billing_usd.is_some()
                 || s.last_billing == 0
                 || time.saturating_sub(s.last_billing) >= DAY
             {
-                s.billing_usd = None;
+                s.billing_sample = None;
                 s.last_billing = 0;
-                s.billing_usd = billing_sample(client, options.billing, required, time)?;
-                s.last_billing = if options.billing { time } else { 0 };
-                check_charges(s.billing_usd)?;
+                let billing = billing_sample(client, monitor, required, time)?;
+                record_billing(s, monitor, billing, time);
+                check_charges(s.billing_sample.as_ref())?;
             }
             Ok(())
         })();
@@ -384,7 +393,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
                 _ => bail!("OCI accepted an instance that is neither RUNNING nor progressing"),
             }
             if time.saturating_sub(s.last_report) >= DAY {
-                report(s, path, time, options.billing)?;
+                report(s, path, time, options.billing.is_some())?;
             } else {
                 state::write(path, s)?;
             }
@@ -422,12 +431,13 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             continue;
         }
         if time.saturating_sub(s.last_report) >= DAY {
-            report(s, path, time, options.billing)?;
+            report(s, path, time, options.billing.is_some())?;
         }
         let submitted = now();
         if submitted >= deadline || STOP.load(Ordering::Relaxed) {
             continue;
         }
+        verify_attestation_time(options)?;
         ensure!(
             can_replay(s.pending.as_ref(), submitted),
             "OCI retry token is near expiry; reconcile the pending launch manually"
@@ -446,6 +456,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
         if STOP.load(Ordering::Relaxed) || now() >= deadline {
             continue;
         }
+        verify_attestation_time(options)?;
         log(&format!(
             "state=submitting attempts={} elapsed_s={} ad={}",
             s.attempts,
@@ -484,6 +495,8 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
                         s.ad = (s.ad + 1) % plan.availability_domains.len();
                     }
                 }
+                let error =
+                    anyhow::Error::new(error).context(OciOperation("Compute.LaunchInstance"));
                 failed(s, path, error, reason, plan.interval.as_secs())?;
             }
         }
@@ -506,41 +519,61 @@ fn launch_details(plan: &Plan, options: &Options, s: &State) -> Result<(LaunchDe
 
 fn billing_sample(
     client: &Client,
-    enabled: bool,
+    monitor: Option<&Monitor>,
     required: bool,
     time: u64,
-) -> Result<Option<f64>> {
-    ensure!(
-        enabled || !required,
-        CostRisk("billing verification requires BILLING_MONITOR_ENABLED=true")
-    );
-    if !enabled {
+) -> Result<Option<Sample>> {
+    let Some(monitor) = monitor else {
+        ensure!(
+            !required,
+            CostRisk("billing verification requires BILLING_MONITOR_ENABLED=true")
+        );
         return Ok(None);
-    }
-    match guard::costs(client, time) {
-        Ok(Some(cost)) => Ok(Some(cost)),
-        Ok(None) if required => {
-            Err(CostRisk("OCI billing did not return usable actual USD cost data").into())
-        }
-        Err(error) if !required && !is_throttled(&error) => {
+    };
+    match monitor.observe(client, time) {
+        Ok(sample) => Ok(Some(sample)),
+        Err(error) if !required && !monitor.has_baseline() && !is_throttled(&error) => {
             log(&format!("phase=billing {}", safe_error(&error)));
             Ok(None)
         }
-        Err(error) if is_throttled(&error) => Err(error),
+        Err(error) if is_throttled(&error) || error.is::<CostRisk>() => Err(error),
         Err(error) => Err(error.context(CostRisk("OCI billing verification failed"))),
-        Ok(None) => Ok(None),
     }
 }
 
-fn check_charges(billing: Option<f64>) -> Result<()> {
-    if let Some(usd) = billing.filter(|usd| *usd > 0.0) {
-        return Err(
-            anyhow::Error::new(CostRisk("OCI billing reported a positive charge")).context(
-                format!("OCI billing reported an actual charge of USD {usd}"),
-            ),
+fn verify_attestation_time(options: &Options) -> Result<()> {
+    if let Some(attestation) = &options.attestation {
+        attestation.verify_time(now())?;
+    }
+    Ok(())
+}
+
+fn verify_billing_policy(s: &State, monitor: Option<&Monitor>) -> Result<()> {
+    if let (Some(existing), Some(monitor)) = (&s.billing_policy, monitor) {
+        ensure!(
+            existing == &monitor.fingerprint,
+            CostRisk(
+                "billing currency or approved baseline differs from the existing hunt journal"
+            )
         );
     }
     Ok(())
+}
+
+fn record_billing(s: &mut State, monitor: Option<&Monitor>, billing: Option<Sample>, time: u64) {
+    if let Some(monitor) = monitor
+        && billing.is_some()
+        && s.billing_policy.is_none()
+    {
+        s.billing_policy = Some(monitor.fingerprint.clone());
+    }
+    s.billing_usd = None;
+    s.billing_sample = billing;
+    s.last_billing = if monitor.is_some() { time } else { 0 };
+}
+
+fn check_charges(billing: Option<&Sample>) -> Result<()> {
+    billing.map_or(Ok(()), Sample::ensure_clear)
 }
 
 fn is_throttled(error: &anyhow::Error) -> bool {
@@ -565,15 +598,11 @@ fn check_guard(s: &mut State, path: &Path, result: Result<()>, interval: u64) ->
     Err(error.context(CostRisk("OCI Always Free preflight could not be verified")))
 }
 
-fn billing_summary(enabled: bool, usd: Option<f64>, time: u64) -> String {
-    match (enabled, usd) {
+fn billing_summary(enabled: bool, sample: Option<&Sample>, time: u64) -> String {
+    match (enabled, sample) {
         (false, _) => "disabled".into(),
         (true, None) => "unavailable".into(),
-        (true, Some(amount)) => format!(
-            "USD {amount} actual cost observed at {} ({})",
-            timestamp(time),
-            guard::COST_WINDOW
-        ),
+        (true, Some(sample)) => sample.describe(time),
     }
 }
 
@@ -584,34 +613,31 @@ fn report(s: &mut State, path: &Path, time: u64, billing_enabled: bool) -> Resul
         s.attempts, s.capacity, s.throttles, time - s.started, timestamp(s.next),
         s.subscription.as_deref().unwrap_or("unverified"),
         s.allowance.as_deref().unwrap_or("resource usage pending"),
-        billing_summary(billing_enabled, s.billing_usd, s.last_billing),
+        billing_summary(billing_enabled, s.billing_sample.as_ref(), s.last_billing),
         if s.ready < s.instances.len() { "waiting for RUNNING" } else { "trying to allocate" }
     ));
     state::write(path, s)
 }
 
 fn read_failed(s: &mut State, path: &Path, error: anyhow::Error, interval: u64) -> Result<()> {
-    match error.downcast::<Error>() {
-        Ok(error) => {
-            let reason = catcher::classify(&error).filter(|r| *r != RetryReason::OutOfCapacity);
-            failed(s, path, error, reason, interval)
-        }
-        Err(error) => Err(error),
-    }
+    let reason = error
+        .downcast_ref::<Error>()
+        .and_then(catcher::classify)
+        .filter(|r| *r != RetryReason::OutOfCapacity);
+    failed(s, path, error, reason, interval)
 }
 
 fn failed(
     s: &mut State,
     path: &Path,
-    error: Error,
+    error: anyhow::Error,
     reason: Option<RetryReason>,
     interval: u64,
 ) -> Result<()> {
-    let retry_after = match &error {
-        Error::Api(api) => api.retry_after.unwrap_or_default(),
+    let retry_after = match error.downcast_ref::<Error>() {
+        Some(Error::Api(api)) => api.retry_after.unwrap_or_default(),
         _ => Duration::ZERO,
     };
-    let error = anyhow::Error::from(error);
     let detail = safe_error(&error);
     log(&format!("state=oci_error {detail}"));
     let Some(reason) = reason else {
@@ -679,7 +705,9 @@ fn lookup(
             query_value(&details.display_name)
         ));
     }
-    let items: Vec<Observed> = client.list("iaas", &uri)?;
+    let items: Vec<Observed> = client
+        .list("iaas", &uri)
+        .context(OciOperation("Compute.ListInstances"))?;
     let marker = pending.map(|p| sha256_hex(p.token.as_bytes()));
     let mut matches = items.into_iter().filter(|obj| {
         obj.instance.display_name.as_deref() == Some(details.display_name.as_str())
@@ -714,7 +742,9 @@ fn get_instance(client: &Client, id: &str) -> Result<Observed> {
         guard::valid_ocid(id, "instance"),
         "invalid persisted instance OCID"
     );
-    let instance: Observed = client.get("iaas", &format!("/20160918/instances/{id}"))?;
+    let instance: Observed = client
+        .get("iaas", &format!("/20160918/instances/{id}"))
+        .context(OciOperation("Compute.GetInstance"))?;
     ensure!(
         instance.instance.id == id,
         "OCI returned an unexpected instance OCID"
@@ -771,14 +801,16 @@ fn running_details(
     let attachments: Vec<Value> = client.list("iaas", &format!(
         "/20160918/bootVolumeAttachments?compartmentId={compartment}&availabilityDomain={}&instanceId={id}",
         query_value(&instance.availability_domain)
-    ))?;
+    )).context(OciOperation("Compute.ListBootVolumeAttachments"))?;
     let boot = attachments
         .iter()
         .find(|item| item["lifecycleState"] == "ATTACHED")
         .and_then(|item| item["bootVolumeId"].as_str())
         .filter(|id| guard::valid_ocid(id, "bootvolume"))
         .context("RUNNING instance did not report an attached boot volume")?;
-    let volume: Value = client.get("iaas", &format!("/20160918/bootVolumes/{boot}"))?;
+    let volume: Value = client
+        .get("iaas", &format!("/20160918/bootVolumes/{boot}"))
+        .context(OciOperation("Blockstorage.GetBootVolume"))?;
     let size = volume["sizeInGBs"]
         .as_u64()
         .context("could not verify actual boot volume size")?;
@@ -786,10 +818,12 @@ fn running_details(
         Some(size) == d.source_details.boot_volume_size_in_gbs && volume["vpusPerGB"] == 10,
         CostRisk("RUNNING instance boot volume differs from the expected size or Balanced tier")
     );
-    let attachments: Vec<Value> = client.list(
-        "iaas",
-        &format!("/20160918/vnicAttachments?compartmentId={compartment}&instanceId={id}"),
-    )?;
+    let attachments: Vec<Value> = client
+        .list(
+            "iaas",
+            &format!("/20160918/vnicAttachments?compartmentId={compartment}&instanceId={id}"),
+        )
+        .context(OciOperation("Compute.ListVnicAttachments"))?;
     let [attachment]: [&Value; 1] = attachments
         .iter()
         .filter(|item| item["lifecycleState"] == "ATTACHED")
@@ -800,7 +834,9 @@ fn running_details(
         .as_str()
         .filter(|id| guard::valid_ocid(id, "vnic"))
         .context("instance VNIC is unavailable")?;
-    let vnic: Value = client.get("iaas", &format!("/20160918/vnics/{vnic}"))?;
+    let vnic: Value = client
+        .get("iaas", &format!("/20160918/vnics/{vnic}"))
+        .context(OciOperation("Networking.GetVnic"))?;
     let public_ip = vnic["publicIp"].as_str().and_then(|ip| ip.parse().ok());
     ensure!(
         vnic["subnetId"] == d.create_vnic_details.subnet_id
@@ -851,7 +887,11 @@ fn success(
         timestamp(now()),
         s.subscription.as_deref().unwrap_or("unverified"),
         s.allowance.as_deref().unwrap_or("no allocation required"),
-        billing_summary(options.billing, s.billing_usd, s.last_billing),
+        billing_summary(
+            options.billing.is_some(),
+            s.billing_sample.as_ref(),
+            s.last_billing
+        ),
         if completed {
             "completed"
         } else {

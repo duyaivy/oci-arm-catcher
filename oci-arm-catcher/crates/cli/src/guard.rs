@@ -1,19 +1,20 @@
 //! Validate the OCI subscription, platform image and tenancy-wide Always Free usage.
 
-use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context as _, Result, ensure};
 use oci_arm_catcher_core::{A1_FLEX, Api as _, Client, LaunchDetails, Plan};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::settings::{EnvFile, pick};
+use crate::ui::OciOperation;
 
 const OCPU: f64 = 2.0;
 const MEMORY: f64 = 12.0;
 // Keep the catcher's existing ceiling below the 200 GB in Oracle's Always Free guide.
 const STORAGE: f64 = 100.0;
-pub const COST_WINDOW: &str = "completed UTC days this month, with at least three days of lookback";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -30,6 +31,7 @@ struct SubscriptionSummary {
 pub enum Subscription {
     FreeTier,
     Payg,
+    ManualPayg,
 }
 
 impl Subscription {
@@ -37,7 +39,52 @@ impl Subscription {
         match self {
             Self::FreeTier => "FREE_TIER/PROMO",
             Self::Payg => "PAYG/UPGRADED",
+            Self::ManualPayg => "PAYG (manual attestation)",
         }
+    }
+
+    pub fn requires_billing(self) -> bool {
+        matches!(self, Self::Payg | Self::ManualPayg)
+    }
+}
+
+pub struct PaygAttestation {
+    tenancy: String,
+    home_region: String,
+    verified_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+}
+
+impl PaygAttestation {
+    pub fn load(file: &EnvFile) -> Result<Option<Self>> {
+        let mode: Option<String> = pick(None, file, "SUBSCRIPTION_VERIFICATION")?;
+        match mode.as_deref() {
+            None | Some("osp") => return Ok(None),
+            Some("manual-payg") => {}
+            _ => anyhow::bail!("SUBSCRIPTION_VERIFICATION must be osp or manual-payg"),
+        }
+        let required = |key| -> Result<String> {
+            pick(None, file, key)?.with_context(|| format!("{key} is required in manual-payg mode"))
+        };
+        let datetime = |key| -> Result<OffsetDateTime> {
+            OffsetDateTime::parse(&required(key)?, &Rfc3339)
+                .with_context(|| format!("{key} must be an RFC3339 timestamp"))
+        };
+        Ok(Some(Self {
+            tenancy: required("PAYG_VERIFIED_TENANCY")?,
+            home_region: required("PAYG_VERIFIED_HOME_REGION")?,
+            verified_at: datetime("PAYG_VERIFIED_AT")?,
+            expires_at: datetime("PAYG_VERIFIED_UNTIL")?,
+        }))
+    }
+
+    pub fn verify_time(&self, now: u64) -> Result<()> {
+        let now = OffsetDateTime::from_unix_timestamp(i64::try_from(now)?)?;
+        ensure!(
+            self.verified_at <= now && now < self.expires_at,
+            CostRisk("manual PAYG attestation is expired or outside its verification period")
+        );
+        Ok(())
     }
 }
 
@@ -105,19 +152,37 @@ pub fn valid_ocid(value: &str, kind: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
-pub fn subscription(client: &Client) -> Result<Subscription> {
+pub fn subscription(
+    client: &Client,
+    attestation: Option<&PaygAttestation>,
+    now: u64,
+) -> Result<Subscription> {
     ensure!(
-        client.home_region()?.as_deref() == Some(client.region()),
-        CostRisk("home region could not be verified")
+        client
+            .home_region()
+            .context(OciOperation("Identity.ListRegionSubscriptions"))?
+            .as_deref()
+            == Some(client.region()),
+        CostRisk("Identity.ListRegionSubscriptions did not verify the selected home region")
     );
-    let subscriptions: Vec<SubscriptionSummary> = client.list(
-        "subscriptions",
-        &format!(
-            "/20191001/subscriptions?compartmentId={}&ospHomeRegion={}",
-            client.tenancy(),
-            client.region()
-        ),
-    )?;
+    if let Some(attestation) = attestation {
+        ensure!(
+            attestation.tenancy == client.tenancy() && attestation.home_region == client.region(),
+            CostRisk("manual PAYG attestation does not match the verified tenancy and home region")
+        );
+        attestation.verify_time(now)?;
+        return Ok(Subscription::ManualPayg);
+    }
+    let subscriptions: Vec<SubscriptionSummary> = client
+        .list(
+            "subscriptions",
+            &format!(
+                "/20191001/subscriptions?compartmentId={}&ospHomeRegion={}",
+                client.tenancy(),
+                client.region()
+            ),
+        )
+        .context(OciOperation("OSP.ListSubscriptions"))?;
     // OSP Gateway SubscriptionSummary (20191001), not the Organizations API.
     // https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html
     if let [sub] = subscriptions.as_slice() {
@@ -128,7 +193,7 @@ pub fn subscription(client: &Client) -> Result<Subscription> {
         }
     }
     Err(
-        CostRisk("OCI must report one verified FREE_TIER/PROMO or PAYG/UPGRADED subscription")
+        CostRisk("OSP.ListSubscriptions must report one verified FREE_TIER/PROMO or PAYG/UPGRADED subscription")
             .into(),
     )
 }
@@ -141,16 +206,16 @@ fn limit(
     name: &str,
 ) -> Result<Availability> {
     use oci_arm_catcher_core::client::query_value;
-    Ok(client.get("limits", &format!(
+    client.get("limits", &format!(
         "/20190729/services/{service}/limits/{name}/resourceAvailability?compartmentId={compartment}&availabilityDomain={}",
         query_value(ad)
-    ))?)
+    )).context(OciOperation("Limits.GetResourceAvailability"))
 }
 
 fn finite(value: Option<f64>) -> Result<f64> {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .ok_or_else(|| CostRisk("Oracle did not report usable resource limit data").into())
+    value.filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| {
+        CostRisk("Limits.GetResourceAvailability did not report usable resource data").into()
+    })
 }
 
 fn check_limits(usage: &Usage, d: &LaunchDetails, count: f64) -> Result<()> {
@@ -174,7 +239,8 @@ pub fn preflight(
     remaining: u64,
 ) -> Result<Usage> {
     let domains: Vec<_> = client
-        .availability_domains()?
+        .availability_domains()
+        .context(OciOperation("Identity.ListAvailabilityDomains"))?
         .into_iter()
         .map(|ad| ad.name)
         .collect();
@@ -182,20 +248,24 @@ pub fn preflight(
         domains.contains(&d.availability_domain),
         CostRisk("launch availability domain could not be verified in the home region")
     );
-    let subnet: Value = client.get(
-        "iaas",
-        &format!("/20160918/subnets/{}", d.create_vnic_details.subnet_id),
-    )?;
+    let subnet: Value = client
+        .get(
+            "iaas",
+            &format!("/20160918/subnets/{}", d.create_vnic_details.subnet_id),
+        )
+        .context(OciOperation("Networking.GetSubnet"))?;
     validate_subnet(&subnet, d.create_vnic_details.assign_public_ip)?;
     let subnet_ad = &subnet["availabilityDomain"];
     ensure!(
         subnet_ad.is_null() || subnet_ad == &d.availability_domain,
         CostRisk("configured subnet is outside the launch availability domain")
     );
-    let image: Value = client.get(
-        "iaas",
-        &format!("/20160918/images/{}", d.source_details.image_id),
-    )?;
+    let image: Value = client
+        .get(
+            "iaas",
+            &format!("/20160918/images/{}", d.source_details.image_id),
+        )
+        .context(OciOperation("Compute.GetImage"))?;
     ensure!(
         platform_image(
             &image,
@@ -204,13 +274,15 @@ pub fn preflight(
         ),
         CostRisk("allowlisted OCI Ubuntu ARM platform image and boot size could not be verified")
     );
-    let _: Value = client.get(
-        "iaas",
-        &format!(
-            "/20160918/images/{}/shapes/{A1_FLEX}",
-            d.source_details.image_id
-        ),
-    )?;
+    let _: Value = client
+        .get(
+            "iaas",
+            &format!(
+                "/20160918/images/{}/shapes/{A1_FLEX}",
+                d.source_details.image_id
+            ),
+        )
+        .context(OciOperation("Compute.GetImageShapeCompatibilityEntry"))?;
 
     let mut usage = Usage::default();
     for (service, name, requested, ceiling) in [
@@ -318,61 +390,10 @@ fn platform_image(image: &Value, os_version: &str, boot_gb: u64) -> bool {
             .is_some_and(|size| size != 0 && size <= boot_gb * 1024)
 }
 
-/// Return one positive actual USD cost, or zero after verifying all returned cost rows.
-pub fn costs(client: &Client, now: u64) -> Result<Option<f64>> {
-    let end = OffsetDateTime::from_unix_timestamp(i64::try_from(now)?)?
-        .replace_time(time::Time::MIDNIGHT);
-    let month = end.replace_day(1)?;
-    let start = month.min(end - time::Duration::days(3));
-    let body = json!({
-        "tenantId": client.tenancy(),
-        "granularity": "DAILY",
-        "queryType": "COST",
-        "groupBy": ["skuPartNumber", "currency"],
-        "timeUsageStarted": start.format(&Rfc3339)?,
-        "timeUsageEnded": end.format(&Rfc3339)?
-    });
-    let base = "/20200107/usage";
-    let mut path = base.to_owned();
-    let mut seen = HashSet::new();
-    let mut has_zero = false;
-    let mut incomplete = false;
-    loop {
-        let (result, next): (Value, _) = client.post_with_page("usageapi", &path, &body)?;
-        if let Some(items) = result["items"].as_array() {
-            for row in items {
-                if row["currency"] != "USD"
-                    || !matches!(row["isForecast"], Value::Null | Value::Bool(false))
-                {
-                    incomplete = true;
-                    continue;
-                }
-                match row["computedAmount"].as_f64().filter(|v| v.is_finite()) {
-                    Some(amount) if amount > 0.0 => return Ok(Some(amount)),
-                    Some(amount) => has_zero |= amount == 0.0,
-                    None => incomplete = true,
-                }
-            }
-        } else {
-            incomplete = true;
-        }
-        let Some(next) = next else {
-            return Ok((has_zero && !incomplete).then_some(0.0));
-        };
-        ensure!(
-            seen.insert(next.clone()) && seen.len() <= 100,
-            CostRisk("OCI billing pagination could not be verified")
-        );
-        path = format!(
-            "{base}?page={}",
-            oci_arm_catcher_core::client::query_value(&next)
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn missing_usage_or_cost_is_not_zero() {

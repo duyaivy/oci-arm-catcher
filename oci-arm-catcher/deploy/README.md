@@ -6,7 +6,7 @@ Dịch vụ chạy với user riêng và đọc cấu hình ở `/etc/oci-arm-ca
 
 ## 1. Chuẩn bị OCI
 
-1. Trong OCI Console tạo compartment dành riêng cho catcher, một IAM group và một người dùng dịch vụ không thuộc nhóm Administrators. Xác minh tenancy ở **Billing & Cost Management → Subscriptions** và **Tenancy → Home Region**. Catcher yêu cầu home region trùng `REGION` và OSP báo đúng một subscription ở trạng thái `FREE_TIER/PROMO` hoặc `PAYG/UPGRADED`. Nếu OCI từ chối, thiếu trường hoặc nâng cấp còn chờ, dry-run sẽ dừng. [OSP SubscriptionSummary](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html)
+1. Trong OCI Console tạo compartment dành riêng cho catcher, một IAM group và một người dùng dịch vụ riêng với quyền tối thiểu. Xác minh tenancy ở **Billing & Cost Management → Subscriptions** và **Tenancy → Home Region**. Chế độ mặc định yêu cầu OSP báo đúng một subscription `FREE_TIER/PROMO` hoặc `PAYG/UPGRADED`. Bot đọc home region trực tiếp từ OCI ở cả hai chế độ. [OSP SubscriptionSummary](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html)
 2. Dùng **My profile → API keys → Add API key** cho người dùng chuyên dụng, đăng ký public key ký API. Có thể tạo RSA 2048 offline bằng `umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out api.pem; openssl pkey -in api.pem -pubout -out api.pub`. Giữ private key ký API trên host và dùng một cặp SSH riêng cho instance. Signer hiện cần PEM đọc được không qua passphrase tương tác.
 3. Tạo `oci.config` từ bản xem trước trong Console. Đặt đường dẫn tuyệt đối và region Singapore. Host service cần sở hữu file cấu hình và private key với mode `0600`; file SSH public key có thể đọc riêng bởi service. Khi xoay key, đăng ký public key mới, dừng service, thay hai file, chạy `check` và `dry-run`, tiếp tục trên cùng state, rồi thu hồi key cũ. [Oracle API Signing Key](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm)
 
@@ -35,7 +35,9 @@ Allow group Catcher to read volume-family in compartment CatcherTarget
 Allow group Catcher to read resource-availability in tenancy
 ```
 
-Các quyền đọc region/AD và OSP Subscription Service phụ thuộc kiểu tenancy và policy được Oracle hỗ trợ. Nếu `dry-run` gặp 401/403 tại subscription, nhờ quản trị viên hoặc Oracle xác nhận quyền đọc cho `ListSubscriptions` của **OSP**. Với PAYG, bật `BILLING_MONITOR_ENABLED=true` và thêm `Allow group Catcher to read usage-report in tenancy` để gọi Usage API với `queryType=COST`. Trên Free Tier, chỉ cần quyền này khi dùng monitor. Dry-run kiểm tra quyền đọc. OCI xác minh `INSTANCE_CREATE` và các quyền VNIC lúc cấp phát. [Core IAM](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/corepolicyreference.htm) · [Limits IAM](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm) · [Usage API](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
+Nếu IAM user nhận 404 `NotAuthorizedOrNotFound` từ `OSP.ListSubscriptions`, giữ quyền hiện tại của bot. Quản trị viên xác minh PAYG trong Console và có thể chủ động đặt `SUBSCRIPTION_VERIFICATION=manual-payg` cùng tenancy, home region và thời hạn xác nhận. Giữ `catcher.env` thuộc `root:oci-arm-catcher` với mode `0640` khi token Discord được đọc qua `LoadCredential` hoặc file riêng. API key trên VPS tiếp tục thuộc user dịch vụ. [Cấu hình xác minh thủ công](ENV_SETUP.md#2-xác-minh-payg-và-cấu-hình-billing)
+
+Với PAYG, bật `BILLING_MONITOR_ENABLED=true`, đặt `BILLING_CURRENCY` đúng với Usage API và cấp `Allow group Catcher to read usage-report in tenancy` để truy vấn `COST`. Trên Free Tier, quyền này chỉ cần khi dùng monitor. Dry-run kiểm tra quyền đọc. OCI xác minh `INSTANCE_CREATE` và các quyền VNIC lúc cấp phát. Log có tên thao tác như `Identity.ListRegionSubscriptions`, `OSP.ListSubscriptions`, `UsageApi.RequestSummarizedUsages` và `Limits.GetResourceAvailability`. Dùng HTTP status, code và `opc_request_id` để đối chiếu lỗi API. [Core IAM](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/corepolicyreference.htm) · [Limits IAM](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm) · [Usage API](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
 
 ### Quota và chi phí
 
@@ -49,7 +51,7 @@ set compute-memory quota standard-a1-memory-count to 6 in compartment CatcherTar
 set block-storage quota total-storage-gb to 50 in compartment CatcherTarget
 ```
 
-Giữ OCI Budget 1 USD và các cảnh báo hiện có. Budget là giới hạn mềm. Billing Monitor truy vấn chi phí thực tế của tenancy theo ngày UTC và theo SKU trong phần tháng đã kết thúc, với tối thiểu ba ngày nhìn lại qua ranh giới tháng. PAYG kiểm tra trước mỗi lần gửi yêu cầu cấp phát. Free Tier kiểm tra tối đa mỗi 24 giờ khi bật monitor. Dữ liệu rỗng, thiếu quyền, tiền tệ khác USD hoặc phản hồi không hợp lệ chặn cấp phát PAYG. HTTP 429 áp dụng backoff hiện có. Một khoản USD dương làm dừng hunt, ghi `cost_risk` và đưa cảnh báo vào hàng đợi Discord. [Compartment Quotas](https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/quota_policy_syntax.htm) · [Budget Alerts](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
+Giữ OCI Budget và các cảnh báo hiện có. Budget là giới hạn mềm. Billing Monitor truy vấn chi phí thực tế của tenancy theo ngày UTC và SKU trong phần tháng đã kết thúc, với tối thiểu ba ngày nhìn lại qua ranh giới tháng. Khi có baseline, truy vấn thêm chiều resource ID. PAYG kiểm tra trước mỗi lần gửi yêu cầu cấp phát. Free Tier kiểm tra tối đa mỗi 24 giờ khi bật monitor. Dữ liệu rỗng, thiếu quyền, tiền tệ khác cấu hình hoặc phản hồi không hợp lệ chặn cấp phát PAYG. HTTP 429 áp dụng backoff hiện có. Mỗi dòng dương chưa được duyệt làm dừng hunt, ghi `cost_risk` và đưa cảnh báo vào hàng đợi Discord. [Compartment Quotas](https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/quota_policy_syntax.htm) · [Budget Alerts](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
 
 Dừng hunt chỉ dừng bot gửi yêu cầu cấp phát. Instance, boot volume và tài nguyên khác giữ nguyên trạng thái trong OCI. Dữ liệu Cost Analysis có thể trễ tới 48 giờ và monitor của catcher chạy đến khi hunt kết thúc. Sau đó, dùng OCI Budget và Cost Analysis để theo dõi chi phí của VPS và các tài nguyên khác. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
 
@@ -92,7 +94,7 @@ sudo -u oci-arm-catcher /usr/local/bin/oci-arm-catcher --oci-config /etc/oci-arm
 
 ## 4. Discord Notify MCP
 
-Endpoint trả HTTP 401 khi thiếu bearer và công bố OAuth metadata với scope `mcp`, PKCE S256, authorization code và refresh token. Lấy access token bằng quy trình do chủ Discord Notify cung cấp. Với token ngắn hạn, quy trình cấp lại/refresh và thay file phải do hệ thống quản lý credential thực hiện. Catcher đọc token mới mỗi lần chạy timer. Dịch vụ systemd đọc token qua `LoadCredential`. Khi chạy thủ công, có thể dùng `MCP_TOKEN_FILE`, biến môi trường `MCP_TOKEN` hoặc `MCP_TOKEN` trong file cấu hình riêng mode `0600`. Chi tiết ở [hướng dẫn biến môi trường](ENV_SETUP.md#5-discord-notify-mcp).
+Endpoint trả HTTP 401 khi thiếu bearer và công bố OAuth metadata với scope `mcp`, PKCE S256, authorization code và refresh token. Lấy access token bằng quy trình do chủ Discord Notify cung cấp. Với token ngắn hạn, quy trình cấp lại/refresh và thay file phải do hệ thống quản lý credential thực hiện. Catcher đọc token mới mỗi lần chạy timer. Dịch vụ systemd đọc token qua `LoadCredential`. Khi chạy thủ công, có thể dùng `MCP_TOKEN_FILE`, biến môi trường `MCP_TOKEN` hoặc `MCP_TOKEN` trong file cấu hình riêng mode `0600`. Chi tiết ở [hướng dẫn biến môi trường](ENV_SETUP.md#6-discord-notify-mcp).
 
 ```bash
 sudo test -e /etc/oci-arm-catcher/mcp-token || \
@@ -158,7 +160,7 @@ Sau khi build xong, nếu đã tạo swap tạm bằng các lệnh trên, tắt 
 
 ### Kiểm tra, phục hồi journal và chạy lại
 
-Cấp quyền Cost Analysis ở mục IAM. Dùng `sudoedit` đặt `BILLING_MONITOR_ENABLED=true` trong env hiện tại. Giữ cấu hình đích, retry, `STATE_DIR` và tích hợp Discord đang dùng. Với mục tiêu hiện tại, cấu hình gồm `VM.Standard.A1.Flex`, 1 OCPU, 6 GB RAM, boot 50 GB và một instance. Kiểm tra route Discord bằng lệnh `check-notify` ở mục 4 nếu thay credential hoặc cần xác minh lại.
+Cấp quyền Cost Analysis ở mục IAM. Dùng `sudoedit` để bật monitor, đặt `BILLING_CURRENCY=SGD` nếu OCI trả SGD và điền xác nhận thủ công nếu OSP của tài khoản dịch vụ không dùng được. Nếu Cost Analysis đã ghi nhận khoản lịch sử, quản trị viên xác minh từng dòng rồi thêm baseline. Giữ cấu hình đích, retry, `STATE_DIR` và tích hợp Discord đang dùng. Mục tiêu hiện tại gồm `VM.Standard.A1.Flex`, 1 OCPU, 6 GB RAM, boot 50 GB và một instance. Kiểm tra route Discord bằng `check-notify` ở mục 4 nếu thay credential. [Các biến xác nhận PAYG và baseline](ENV_SETUP.md#2-xác-minh-payg-và-cấu-hình-billing)
 
 ```bash
 sudo install -m 0755 target/release/oci-arm-catcher /usr/local/bin/oci-arm-catcher.new
@@ -188,7 +190,7 @@ Chỉ restart hunt sau khi xác minh thành công. Nếu `resume` báo còn th�
 
 ### Rollback
 
-Khôi phục binary và env đã sao lưu, giữ journal và con trỏ thông báo mới nhất. Snapshot cũ có thể thiếu một lần tạo đã gửi hoặc một thông báo đã giao. Chỉ dùng snapshot sau khi đã đối chiếu với OCI và Discord Notify. Binary trước bản cập nhật này chỉ hỗ trợ Free Tier, vì vậy để provisioner dừng khi rollback trên PAYG.
+Khôi phục binary và env đã sao lưu, giữ journal và con trỏ thông báo mới nhất. Snapshot cũ có thể thiếu một lần tạo đã gửi hoặc một thông báo đã giao. Chỉ dùng snapshot sau khi đã đối chiếu với OCI và Discord Notify. Trên VPS cần xác nhận thủ công hoặc billing SGD, giữ provisioner ở trạng thái dừng sau khi rollback về bản chỉ hỗ trợ PAYG qua OSP với billing USD.
 
 ```bash
 sudo systemctl stop oci-arm-catcher-notify.timer

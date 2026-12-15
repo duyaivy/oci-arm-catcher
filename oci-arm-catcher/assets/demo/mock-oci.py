@@ -78,6 +78,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/availabilityDomains"):
             self.reply(200, [{"name": ad} for ad in ADS])
         elif path.endswith("/subscriptions"):
+            if MODE == "osp_forbidden":
+                self.reply(404, {"code": "NotAuthorizedOrNotFound", "message": "refused SECRET_IN_BODY"})
+                return
             plan, upgrade = ("PAYG", "UPGRADED") if MODE.startswith("payg") else ("FREE_TIER", "PROMO")
             if MODE == "paid":
                 plan = "PAYG"
@@ -105,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, subnet)
         elif path.endswith("/images"):
             self.reply(200, [{"id": IMAGE, "displayName": NAME}])
-        elif path.endswith(f"/images/{IMAGE}"):
+        elif path.endswith(f"/images/{IMAGE}") and MODE != "missing_image":
             self.reply(200, {
                 "id": IMAGE, "displayName": NAME, "lifecycleState": "AVAILABLE",
                 "operatingSystem": "Canonical Ubuntu", "operatingSystemVersion": "24.04",

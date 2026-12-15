@@ -35,7 +35,13 @@ pub struct State {
     pub next: u64,
     pub last_report: u64,
     pub last_billing: u64,
+    // Read shutdown journals written before configurable currencies were supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_sample: Option<crate::billing::Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
     pub allowance: Option<String>,
@@ -63,6 +69,8 @@ impl State {
             last_report: now,
             last_billing: 0,
             billing_usd: None,
+            billing_sample: None,
+            billing_policy: None,
             subscription: None,
             allowance: None,
             attempts: 0,
@@ -92,6 +100,14 @@ pub fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub fn sha256_hex(payload: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, payload)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn timestamp(seconds: u64) -> String {

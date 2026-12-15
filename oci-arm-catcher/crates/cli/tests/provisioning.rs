@@ -7,8 +7,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use time::{
+    Duration as CalendarDuration, OffsetDateTime, Time, format_description::well_known::Rfc3339,
+};
+
+const TENANCY: &str = "ocid1.tenancy.oc1..mock";
 
 struct Server(Child);
 
@@ -27,6 +32,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: &str) -> Self {
+        Self::in_home_region(mode, "us-ashburn-1")
+    }
+
+    fn in_home_region(mode: &str, home_region: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let trace = dir.path().join("requests.jsonl");
@@ -35,6 +44,7 @@ impl Fixture {
                 .arg(root.join("assets/demo/mock-oci.py"))
                 .arg("0")
                 .env("MOCK_MODE", mode)
+                .env("MOCK_HOME_REGION", home_region)
                 .env("MOCK_FAILS", "1")
                 .env("MOCK_TRACE", trace)
                 .env("MOCK_SUBSCRIPTIONS", dir.path().join("subscriptions.json"))
@@ -59,7 +69,7 @@ impl Fixture {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(dir.path().join("id.pub"), "ssh-ed25519 AAAA mock\n").unwrap();
         fs::write(dir.path().join("catcher.env"), format!(
-            "REGION=us-ashburn-1\nSTATE_DIR={}\nSSH_KEY_FILE={}\nCOMPARTMENT_ID=ocid1.tenancy.oc1..mock\nAVAILABILITY_DOMAIN=Abcd:US-ASHBURN-AD-1\nIMAGE_ID=ocid1.image.oc1.us-ashburn-1.aaaademoubuntu2404arm\nSUBNET_ID=ocid1.subnet.oc1.us-ashburn-1.aaaademoprivatesubnet\nRETRY_INTERVAL=1\nMAX_RUNTIME_SECONDS=45\n",
+            "REGION=us-ashburn-1\nSTATE_DIR={}\nSSH_KEY_FILE={}\nCOMPARTMENT_ID=ocid1.tenancy.oc1..mock\nAVAILABILITY_DOMAIN=Abcd:US-ASHBURN-AD-1\nIMAGE_ID=ocid1.image.oc1.us-ashburn-1.aaaademoubuntu2404arm\nSUBNET_ID=ocid1.subnet.oc1.us-ashburn-1.aaaademoprivatesubnet\nRETRY_INTERVAL=1\nMAX_RUNTIME_SECONDS=45\nBILLING_CURRENCY=USD\n",
             dir.path().join("state").display(), dir.path().join("id.pub").display()
         )).unwrap();
         Self {
@@ -343,10 +353,15 @@ fn payg_dry_run_and_launch_verify_billing_and_support_two_ocpus() {
     );
     let s = f.snapshot().unwrap();
     assert_eq!(s["subscription"], "PAYG/UPGRADED");
-    assert_eq!(s["billing_usd"], 0.0);
-    assert!(s["notices"].as_array().unwrap().iter().any(|n|
-        n["status"] == "completed" && n["summary"].as_str().unwrap().contains("USD 0")
-    ));
+    assert_eq!(s["billing_sample"]["currency"], "USD");
+    assert!(s["billing_sample"]["charge"].is_null());
+    assert!(s["notices"].as_array().unwrap().iter().any(|n| {
+        n["status"] == "completed"
+            && n["summary"]
+                .as_str()
+                .unwrap()
+                .contains("No unapproved USD cost")
+    }));
     let usage = f
         .requests()
         .into_iter()
@@ -370,7 +385,7 @@ fn free_tier_still_launches_with_billing_disabled_or_unavailable() {
         assert!(f.run("run").status.success());
         let state = f.snapshot().unwrap();
         assert_eq!(state["subscription"], "FREE_TIER/PROMO");
-        assert!(state["billing_usd"].is_null());
+        assert!(state["billing_sample"].is_null());
         assert_eq!(
             f.requests().iter().any(|r| r["path"] == "/20200107/usage"),
             enabled
@@ -468,7 +483,7 @@ fn payg_unavailable_billing_blocks_dry_run_and_launch() {
         assert!(!String::from_utf8_lossy(&run.stdout).contains("SECRET_IN_BODY"));
         let s = f.snapshot().unwrap();
         assert_eq!(s["ended"], "cost_risk");
-        assert!(s["billing_usd"].is_null());
+        assert!(s["billing_sample"].is_null());
         assert!(f.posts().is_empty());
         assert!(
             s["notices"]
@@ -488,7 +503,7 @@ fn payg_billing_throttle_holds_without_submitting() {
     let s = f.wait_state(|s| s["throttles"] == 1);
     Fixture::stop_child(&mut child);
     assert!(s["next"].as_u64().unwrap() >= s["started"].as_u64().unwrap() + 1800);
-    assert!(s["billing_usd"].is_null());
+    assert!(s["billing_sample"].is_null());
     assert!(f.posts().is_empty());
 }
 
@@ -504,7 +519,10 @@ fn payg_positive_cost_on_later_page_or_after_launch_stops_hunt() {
         assert!(!output.status.success(), "{mode}: {output:?}");
         let s = f.snapshot().unwrap();
         assert_eq!(s["ended"], "cost_risk");
-        assert_eq!(s["billing_usd"], 0.0000001);
+        assert_eq!(
+            s["billing_sample"]["charge"]["amount"].as_f64(),
+            Some(0.0000001)
+        );
         assert_eq!(
             s["instances"].as_array().unwrap().len(),
             usize::from(launched)
@@ -513,7 +531,7 @@ fn payg_positive_cost_on_later_page_or_after_launch_stops_hunt() {
         let notice = s["notices"].as_array().unwrap().last().unwrap();
         assert_eq!(notice["status"], "error");
         let summary = notice["summary"].as_str().unwrap();
-        assert!(summary.contains("USD 0.0000001"), "{summary}");
+        assert!(summary.contains("Unapproved charge of USD "), "{summary}");
         assert!(summary.contains("Existing OCI resources"), "{summary}");
         assert!(f.requests().iter().all(|r| r["method"] != "DELETE"));
         assert!(!f.run("resume").status.success());
@@ -598,4 +616,293 @@ fn resume_preserves_legacy_journal_token_and_notification_cursor() {
             .iter()
             .any(|n| n["title"] == "OCI hunt daily report")
     );
+}
+
+fn attestation(tenancy: &str, home_region: &str, verified: i64, expires: i64) -> String {
+    let now = OffsetDateTime::now_utc();
+    let date = |days| {
+        (now + CalendarDuration::days(days))
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    format!(
+        "PAYG_VERIFIED_TENANCY={tenancy}\nPAYG_VERIFIED_HOME_REGION={home_region}\nPAYG_VERIFIED_AT={}\nPAYG_VERIFIED_UNTIL={}\n",
+        date(verified),
+        date(expires)
+    )
+}
+
+fn configure_manual(f: &Fixture) {
+    f.append("SUBSCRIPTION_VERIFICATION=manual-payg\nBILLING_MONITOR_ENABLED=true\nBILLING_CURRENCY=SGD\n");
+    f.append(&attestation(TENANCY, "us-ashburn-1", -1, 7));
+}
+
+fn cost_row(days_ago: i64, sku: &str, resource_id: &str, amount: f64) -> Value {
+    let start =
+        OffsetDateTime::now_utc().replace_time(Time::MIDNIGHT) - CalendarDuration::days(days_ago);
+    json!({
+        "currency": "SGD",
+        "computedAmount": amount,
+        "skuPartNumber": sku,
+        "resourceId": resource_id,
+        "timeUsageStarted": start.format(&Rfc3339).unwrap(),
+        "timeUsageEnded": (start + CalendarDuration::DAY).format(&Rfc3339).unwrap()
+    })
+}
+
+fn baseline(tenancy: &str, currency: &str, historical: &Value) -> String {
+    let date = &historical["timeUsageStarted"].as_str().unwrap()[..10];
+    let baseline = json!({"tenancy":tenancy,"currency":currency,"rows":[{
+        "date":date,"sku":historical["skuPartNumber"],"resource_id":historical["resourceId"],
+        "amount":historical["computedAmount"]
+    }]});
+    format!("BILLING_BASELINE={baseline}\n")
+}
+
+#[test]
+fn osp_404_requires_an_explicit_manual_mode_before_resuming_in_sgd() {
+    let f = Fixture::new("osp_forbidden");
+    f.append("BILLING_MONITOR_ENABLED=true\nBILLING_CURRENCY=SGD\n");
+    // Confirmation fields alone never switch the default OSP mode.
+    f.append(&attestation(TENANCY, "us-ashburn-1", -1, 7));
+    let output = f.run("run");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(log.contains("OSP.ListSubscriptions"), "{log}");
+    assert!(
+        log.contains("http=404 code=NotAuthorizedOrNotFound"),
+        "{log}"
+    );
+    assert!(!log.contains("SECRET_IN_BODY"));
+    assert!(f.posts().is_empty());
+    let before = f.snapshot().unwrap();
+    assert_eq!(before["ended"], "cost_risk");
+
+    configure_manual(&f);
+    let cost = cost_row(2, "B12345", "example-resource", 0.006552701097);
+    f.mock("billing.json", &json!([cost]));
+    let dry = f.run("dry-run");
+    assert!(
+        !dry.status.success(),
+        "historical charge needs explicit approval"
+    );
+    let log = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        log.contains("SGD 0.006552701097") && log.contains("SKU B12345"),
+        "{log}"
+    );
+    f.append(&baseline(TENANCY, "SGD", &cost));
+    let dry = f.run("dry-run");
+    assert!(dry.status.success(), "{dry:?}");
+    assert_eq!(f.snapshot().unwrap(), before);
+    assert!(f.run("resume").status.success());
+    assert!(f.posts().is_empty());
+    let output = f.run("run");
+    assert!(output.status.success(), "{output:?}");
+    let after = f.snapshot().unwrap();
+    assert_eq!(after["run_id"], before["run_id"]);
+    assert_eq!(after["subscription"], "PAYG (manual attestation)");
+    assert_eq!(after["billing_sample"]["currency"], "SGD");
+    assert_eq!(after["billing_sample"]["approved_rows"], 1);
+    assert_eq!(f.posts().len(), 1);
+    assert_eq!(f.posts()[0]["details"]["shapeConfig"]["ocpus"], 1.0);
+    assert_eq!(f.posts()[0]["details"]["shapeConfig"]["memoryInGBs"], 6.0);
+    assert_eq!(
+        f.posts()[0]["details"]["sourceDetails"]["bootVolumeSizeInGBs"],
+        50
+    );
+    let requests = f.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("/20191001/subscriptions"))
+            .count(),
+        1
+    );
+    assert!(requests.iter().any(|r| r["path"] == "/20200107/usage"
+        && r["details"]["groupBy"] == json!(["skuPartNumber", "currency", "resourceId"])));
+}
+
+#[test]
+fn manual_payg_rejects_expired_future_and_mismatched_attestations() {
+    for (tenancy, region, home_region, from, until, reason) in [
+        (
+            TENANCY,
+            "us-ashburn-1",
+            "us-ashburn-1",
+            -2,
+            -1,
+            "verification period",
+        ),
+        (
+            TENANCY,
+            "us-ashburn-1",
+            "us-ashburn-1",
+            1,
+            2,
+            "verification period",
+        ),
+        (
+            "ocid1.tenancy.oc1..other",
+            "us-ashburn-1",
+            "us-ashburn-1",
+            -1,
+            1,
+            "does not match",
+        ),
+        (
+            TENANCY,
+            "us-phoenix-1",
+            "us-ashburn-1",
+            -1,
+            1,
+            "does not match",
+        ),
+        (
+            TENANCY,
+            "us-ashburn-1",
+            "us-phoenix-1",
+            -1,
+            1,
+            "Identity.ListRegionSubscriptions",
+        ),
+    ] {
+        let f = Fixture::in_home_region("osp_forbidden", home_region);
+        f.append("SUBSCRIPTION_VERIFICATION=manual-payg\nBILLING_MONITOR_ENABLED=true\nBILLING_CURRENCY=SGD\n");
+        f.append(&attestation(tenancy, region, from, until));
+        let output = f.run("run");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert_eq!(f.snapshot().unwrap()["ended"], "cost_risk");
+        assert!(f.requests().iter().all(|r| r["method"] != "POST"));
+    }
+}
+
+#[test]
+fn manual_payg_still_requires_billing_and_checks_the_provisioning_guard() {
+    for (mode, settings, reason) in [
+        (
+            "osp_forbidden",
+            "BILLING_MONITOR_ENABLED=false\n",
+            "BILLING_MONITOR_ENABLED",
+        ),
+        ("missing_image", "", "Compute.GetImage"),
+        ("unknown_subnet", "", "subnet"),
+        ("payg_core_quota", "", "tenancy ceiling"),
+    ] {
+        let f = Fixture::new(mode);
+        configure_manual(&f);
+        f.append(settings);
+        f.mock(
+            "billing.json",
+            &json!([{"currency":"SGD","computedAmount":0}]),
+        );
+        let output = f.run("run");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert!(f.posts().is_empty());
+    }
+}
+
+#[test]
+fn billing_requires_an_explicit_currency_and_accepts_other_configured_codes() {
+    let f = Fixture::new("payg");
+    f.append("BILLING_MONITOR_ENABLED=true\nBILLING_CURRENCY=\n");
+    let missing = f.run("dry-run");
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("BILLING_CURRENCY is required"));
+    f.append("BILLING_CURRENCY=EUR\n");
+    let mismatch = f.run("dry-run");
+    assert!(!mismatch.status.success());
+    let log = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        log.contains("unexpected currency USD (expected EUR)"),
+        "{log}"
+    );
+    f.mock(
+        "billing.json",
+        &json!([{"currency":"EUR","computedAmount":0}]),
+    );
+    let dry = f.run("dry-run");
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(f.posts().is_empty());
+}
+
+#[test]
+fn baseline_cannot_mask_increases_new_buckets_duplicates_or_be_changed_after_a_stop() {
+    let historical = cost_row(2, "B12345", "example-resource", 0.006552701097);
+    for posted in [
+        json!([cost_row(2, "B12345", "example-resource", 0.006552701098)]),
+        json!([cost_row(1, "B12345", "example-resource", 0.0000001)]),
+        json!([cost_row(2, "B99999", "example-resource", 0.0000001)]),
+        json!([cost_row(2, "B12345", "other-resource", 0.0000001)]),
+        json!([historical, historical]),
+        json!([
+            cost_row(2, "B12345", "example-resource", 0.0000001),
+            cost_row(2, "B99999", "example-resource", -0.006552701097)
+        ]),
+    ] {
+        let f = Fixture::new("osp_forbidden");
+        configure_manual(&f);
+        f.append(&baseline(TENANCY, "SGD", &historical));
+        f.mock("billing.json", &posted);
+        let output = f.run("run");
+        assert!(!output.status.success(), "{output:?}");
+        let s = f.snapshot().unwrap();
+        assert_eq!(s["ended"], "cost_risk");
+        assert_eq!(s["billing_sample"]["currency"], "SGD");
+        assert!(s["billing_sample"]["charge"].is_object());
+        assert!(s["billing_policy"].is_string());
+        assert!(f.posts().is_empty());
+
+        f.append(&baseline(TENANCY, "SGD", &posted[0]));
+        f.mock(
+            "billing.json",
+            &json!([{"currency":"SGD","computedAmount":0}]),
+        );
+        if posted[0] == historical {
+            // A duplicated approved row can never add approved balance.
+            f.append("BILLING_BASELINE=\n");
+        }
+        let resume = f.run("resume");
+        assert!(!resume.status.success(), "{resume:?}");
+        assert!(String::from_utf8_lossy(&resume.stderr).contains("differs from the existing hunt"));
+        assert_eq!(f.snapshot().unwrap(), s);
+    }
+}
+
+#[test]
+fn baseline_must_match_the_tenancy_currency_and_a_completed_day() {
+    for (tenancy, currency, ago, reason) in [
+        (
+            "ocid1.tenancy.oc1..other",
+            "SGD",
+            2,
+            "tenancy does not match",
+        ),
+        (TENANCY, "USD", 2, "configured currency"),
+        (TENANCY, "SGD", 0, "completed UTC days"),
+    ] {
+        let f = Fixture::new("osp_forbidden");
+        configure_manual(&f);
+        let cost = cost_row(ago, "B12345", "example-resource", 0.006552701097);
+        f.append(&baseline(tenancy, currency, &cost));
+        f.mock("billing.json", &json!([cost]));
+        let dry = f.run("dry-run");
+        assert!(!dry.status.success(), "{dry:?}");
+        assert!(
+            String::from_utf8_lossy(&dry.stderr).contains(reason),
+            "{dry:?}"
+        );
+        assert!(f.posts().is_empty());
+    }
 }

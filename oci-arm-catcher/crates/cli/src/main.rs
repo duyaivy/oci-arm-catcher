@@ -22,6 +22,7 @@ fn stdout_failed(e: std::io::Error) -> ! {
 }
 
 mod args;
+mod billing;
 mod exit;
 mod guard;
 mod hunt;

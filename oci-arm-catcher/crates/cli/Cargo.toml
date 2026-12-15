@@ -22,10 +22,10 @@ dirs.workspace = true
 oci-arm-catcher-core.workspace = true
 ring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile.workspace = true
 thiserror.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["parsing"] }
 ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
