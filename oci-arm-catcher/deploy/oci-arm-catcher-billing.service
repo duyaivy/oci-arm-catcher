@@ -1,0 +1,21 @@
+[Unit]
+Description=Check OCI posted costs and allowance
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=oci-arm-catcher
+Group=oci-arm-catcher
+Type=oneshot
+ExecStart=/usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env --oci-config /etc/oci-arm-catcher/oci.config billing
+StateDirectory=oci-arm-catcher
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=5min
+LogNamespace=oci-arm-catcher
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UnsetEnvironment=OCI_ARM_CATCHER_ENDPOINT

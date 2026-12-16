@@ -26,6 +26,7 @@ Ví dụ bên dưới dùng group `Catcher` và compartment `CatcherTarget` ch�
 ```text
 Allow group Catcher to read instances in compartment CatcherTarget
 Allow group Catcher to manage instances in compartment CatcherTarget where request.permission = 'INSTANCE_CREATE'
+Allow group Catcher to use instances in compartment CatcherTarget where request.permission = 'INSTANCE_UPDATE'
 Allow group Catcher to read instance-images in tenancy
 Allow group Catcher to read app-catalog-listing in tenancy
 Allow group Catcher to use subnets in compartment CatcherTarget
@@ -51,9 +52,17 @@ set compute-memory quota standard-a1-memory-count to 6 in compartment CatcherTar
 set block-storage quota total-storage-gb to 50 in compartment CatcherTarget
 ```
 
-Giữ OCI Budget và các cảnh báo hiện có. Budget là giới hạn mềm. Billing Monitor truy vấn chi phí thực tế của tenancy theo ngày UTC và SKU trong phần tháng đã kết thúc, với tối thiểu ba ngày nhìn lại qua ranh giới tháng. Khi có baseline, truy vấn thêm chiều resource ID. PAYG kiểm tra trước mỗi lần gửi yêu cầu cấp phát. Free Tier kiểm tra tối đa mỗi 24 giờ khi bật monitor. Dữ liệu rỗng, thiếu quyền, tiền tệ khác cấu hình hoặc phản hồi không hợp lệ chặn cấp phát PAYG. HTTP 429 áp dụng backoff hiện có. Mỗi dòng dương chưa được duyệt làm dừng hunt, ghi `cost_risk` và đưa cảnh báo vào hàng đợi Discord. [Compartment Quotas](https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/quota_policy_syntax.htm) · [Budget Alerts](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
+Giữ OCI Budget và các cảnh báo hiện có. Catcher kiểm tra quota A1 theo AD và vùng, đối chiếu usage root với compartment đích, và thêm đúng phần CPU/RAM tăng thêm khi resize. Nếu quota vùng bằng 0, quota AD còn trống cũng không cho phép cấp phát. Dùng `oci limits definition list` và Quotas Console để xác định scope và chính sách cho tenancy. [OCI service limits](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/view-tenancy.htm)
 
-Dừng hunt chỉ dừng bot gửi yêu cầu cấp phát. Instance, boot volume và tài nguyên khác giữ nguyên trạng thái trong OCI. Dữ liệu Cost Analysis có thể trễ tới 48 giờ và monitor của catcher chạy đến khi hunt kết thúc. Sau đó, dùng OCI Budget và Cost Analysis để theo dõi chi phí của VPS và các tài nguyên khác. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
+Billing đọc các ngày UTC đã kết thúc trong 62 ngày gần đây. Baseline chỉ khớp dòng chính xác theo tenancy, tiền tệ, ngày UTC, SKU, resource ID và số tiền thập phân. Dữ liệu rỗng, không đủ mới, forecast, sai tiền tệ hoặc không đọc được sẽ chặn PAYG. Dữ liệu posted có thể trễ tới 48 giờ. Quota và trần của ứng dụng không bảo đảm tổng chi phí PAYG bằng 0. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
+
+`ListLimitDefinitions` requires tenancy-level `inspect resource-availability`, which the existing `read resource-availability in tenancy` policy includes. `ListCompartments` uses the signing tenancy's `ACCESSIBLE` hierarchy, including compartments where the user already has permission to inspect a resource. The configured compartment must appear in this list. `GetInstance` and `ListInstances` reuse the existing instance read permissions. `ListBootVolumeAttachments` uses the existing instance and volume-attachment inspect permissions together with `VOLUME_INSPECT`. `GetBootVolume` also uses `VOLUME_INSPECT`, covered by the existing volume-family rule. The resize adds only `INSTANCE_UPDATE` if the dedicated user lacks it. The billing timer uses just the subscription, usage-report and limits read paths. It needs no instance or storage mutation permissions. [Core API permissions](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/corepolicyreference_topic-Permissions_Required_for_Each_API_Operation.htm) · [Limits IAM](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm) · [Compartment discovery](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/iam/compartment/list.html)
+
+If OCI denies the compartment lookup, grant only the missing compartment-discovery permission to the existing group. [IAM compartment permissions](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/iampolicyreference.htm)
+
+```text
+Allow group Catcher to inspect compartments in tenancy where request.operation = 'ListCompartments'
+```
 
 ## 2. Build và cài file
 
@@ -72,7 +81,7 @@ sudo test -e /etc/oci-arm-catcher/ssh.pub || \
   sudo install -o root -g oci-arm-catcher -m 0640 ./ssh.pub /etc/oci-arm-catcher/ssh.pub
 sudo test -e /etc/oci-arm-catcher/catcher.env || \
   sudo install -o root -g oci-arm-catcher -m 0640 .env.example /etc/oci-arm-catcher/catcher.env
-sudo install -m 0644 deploy/oci-arm-catcher.service deploy/oci-arm-catcher-notify.service deploy/oci-arm-catcher-notify.timer /etc/systemd/system/
+sudo install -m 0644 deploy/oci-arm-catcher.service deploy/oci-arm-catcher-*.{service,timer} /etc/systemd/system/
 sudo install -D -m 0644 deploy/journald-limits.conf /etc/systemd/journald@oci-arm-catcher.conf.d/limits.conf
 sudo systemctl daemon-reload
 ```
@@ -116,6 +125,8 @@ Sau khi dry-run đạt và bạn muốn bắt đầu cấp phát thật, bật s
 ```bash
 sudo systemctl enable --now oci-arm-catcher.service
 sudo systemctl enable --now oci-arm-catcher-notify.timer
+# Khi đã bật BILLING_MONITOR_ENABLED=true và catcher billing đã xác minh được dữ liệu:
+sudo systemctl enable --now oci-arm-catcher-billing.timer
 sudo systemctl status oci-arm-catcher.service
 sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher.service -f
 sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher-notify.service
@@ -126,79 +137,194 @@ sudo systemctl restart oci-arm-catcher.service
 
 Systemd dùng namespace journal riêng với giới hạn 32 MB, file 8 MB và giữ tối đa 14 ngày. Timer cứ hai phút thử chuyển thông báo và đọc trạng thái delivery; lỗi MCP chỉ ảnh hưởng worker. Có thể gọi `sudo systemctl start oci-arm-catcher-notify.service` để đẩy hàng đợi. Restart dịch vụ hunt tiếp tục journal cũ và giữ thời điểm retry, thời lượng, bộ đếm và pending token. Deadline tính cả thời gian host tắt. Dùng một host, một user dịch vụ và một thư mục state duy nhất; filesystem cục bộ bền vững. Giữ hostname/clock đồng bộ. Khi đã hoàn tất, hết giới hạn, dừng do quota/tài khoản hoặc lỗi nghiêm trọng, journal vẫn là terminal qua reboot. Service đặt `Restart=no`.
 
-## 6. Cập nhật, rollback và phục hồi
+## 6. VPS2 upgrade and rollback
 
-### Sao lưu và build trên VPS 1 GB
+Use the reviewed feature commit. If it has not been published to an authorized repository, transfer it from the development checkout with a Git bundle. Run this from the committed checkout on the development machine and use the SSH destination you already use for VPS2.
 
-Chạy trong thư mục chứa `Cargo.toml`. Ví dụ dùng đường dẫn từ các unit trong repository. Nếu VPS đã cấu hình `STATE_DIR` hoặc đường dẫn khác, dùng đúng đường dẫn đang chạy. Giữ bản sao lưu riêng tư vì journal chứa pending token và OCID.
+```bash
+git bundle create /tmp/oci-arm-catcher-upgrade.bundle main
+scp /tmp/oci-arm-catcher-upgrade.bundle VPS2:/home/vps2/oci-arm-catcher-upgrade.bundle
+```
+
+### Inspect and build on VPS2
+
+Run the following on VPS2, in Bash. Keep this shell open for the remaining commands.
+
+```bash
+set -euo pipefail
+cd /home/vps2/oci-arm-catcher/oci-arm-catcher
+git status --short
+test -z "$(git status --porcelain)"
+git fetch /home/vps2/oci-arm-catcher-upgrade.bundle main
+git merge-base --is-ancestor HEAD FETCH_HEAD
+git switch --detach FETCH_HEAD
+git log -1 --oneline
+if [[ ! -f Cargo.toml && -f oci-arm-catcher/Cargo.toml ]]; then cd oci-arm-catcher; fi
+test -f Cargo.toml
+test -f crates/cli/Cargo.toml
+
+sudo /usr/local/bin/oci-arm-catcher --version
+sudo stat -c '%a %U:%G %n' /usr/local/bin/oci-arm-catcher \
+  /etc/oci-arm-catcher/catcher.env /etc/oci-arm-catcher/oci.config /var/lib/oci-arm-catcher
+sudo systemctl show -p FragmentPath -p DropInPaths -p ActiveState \
+  oci-arm-catcher.service oci-arm-catcher-notify.service oci-arm-catcher-notify.timer
+sudo find /var/lib/oci-arm-catcher -maxdepth 3 -type f -printf '%m %u:%g %P\n'
+sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher.service -n 30 --no-pager
+
+CARGO_PROFILE_RELEASE_LTO=false cargo build --release --locked --jobs 1 -p oci-arm-catcher
+test -x target/release/oci-arm-catcher
+target/release/oci-arm-catcher --version
+```
+
+Review the legacy journal for pending requests before upgrading. The read-only status command can also verify the stopped tree in the next step. In OCI Console, review Audit or the original request ID for the prior direct UpdateInstance. Confirm that the selected instance belongs to `CatcherTarget`, the shape change is settled, and the instance is `RUNNING`. A preview of the previous CPU and RAM alone cannot prove an update was rejected. Use an existing authorized Audit viewer or contact Oracle Support if the response is unclear.
+
+### Stop, back up and install
 
 ```bash
 sudo systemctl stop oci-arm-catcher-notify.timer
 sudo systemctl stop oci-arm-catcher.service oci-arm-catcher-notify.service
-catcher_state=/var/lib/oci-arm-catcher
-catcher_backup="/var/backups/oci-arm-catcher-$(date -u +%Y%m%dT%H%M%SZ)"
-sudo install -d -m 0700 "$catcher_backup"
-sudo cp -a "$catcher_state" "$catcher_backup/state"
-sudo cp -a /usr/local/bin/oci-arm-catcher /etc/oci-arm-catcher/catcher.env "$catcher_backup/"
-git pull --ff-only origin main
-free -h
-swapon --show
-CARGO_PROFILE_RELEASE_LTO=false cargo build --release --locked --jobs 1
-```
 
-Nếu VPS thiếu bộ nhớ khi build, dùng swap tạm 2 GB khi còn đủ dung lượng đĩa và `/swapfile-oci-catcher-build` chưa tồn tại. Chạy lại cùng lệnh build sau khi bật swap.
+backup="$(sudo mktemp -d /root/oci-arm-catcher-upgrade.XXXXXXXX)"
+printf 'Private rollback backup is %s\n' "$backup"
+sudo mkdir "$backup/units"
+sudo cp -a /usr/local/bin/oci-arm-catcher "$backup/binary"
+sudo cp -a /etc/oci-arm-catcher "$backup/config"
+sudo cp -a /var/lib/oci-arm-catcher "$backup/state"
+for unit in oci-arm-catcher.service oci-arm-catcher-notify.service \
+  oci-arm-catcher-notify.timer oci-arm-catcher-resize.service \
+  oci-arm-catcher-hunt@.service oci-arm-catcher-billing.service oci-arm-catcher-billing.timer
+do
+  if sudo test -e "/etc/systemd/system/$unit"; then
+    sudo cp -a "/etc/systemd/system/$unit" "$backup/units/$unit"
+  fi
+done
 
-```bash
-sudo test ! -e /swapfile-oci-catcher-build &&
-  sudo fallocate -l 2G /swapfile-oci-catcher-build &&
-  sudo chmod 0600 /swapfile-oci-catcher-build &&
-  sudo mkswap /swapfile-oci-catcher-build &&
-  sudo swapon /swapfile-oci-catcher-build
-```
+sudo install -o root -g root -m 0755 target/release/oci-arm-catcher \
+  /usr/local/bin/oci-arm-catcher.new
+sudo mv -T /usr/local/bin/oci-arm-catcher.new /usr/local/bin/oci-arm-catcher
+sudo cmp -s target/release/oci-arm-catcher /usr/local/bin/oci-arm-catcher
+sudo install -o root -g root -m 0644 deploy/oci-arm-catcher-{resize,hunt@,billing}.service \
+  deploy/oci-arm-catcher-billing.timer /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/oci-arm-catcher-{resize,hunt@,billing}.service \
+  /etc/systemd/system/oci-arm-catcher-billing.timer
+sudo systemctl daemon-reload
+sudo cmp -s "$backup/config/catcher.env" /etc/oci-arm-catcher/catcher.env
+sudo cmp -s "$backup/config/oci.config" /etc/oci-arm-catcher/oci.config
 
-Sau khi build xong, nếu đã tạo swap tạm bằng các lệnh trên, tắt swap với `sudo swapoff /swapfile-oci-catcher-build` rồi xóa file bằng `sudo rm /swapfile-oci-catcher-build`.
-
-### Kiểm tra, phục hồi journal và chạy lại
-
-Cấp quyền Cost Analysis ở mục IAM. Dùng `sudoedit` để bật monitor, đặt `BILLING_CURRENCY=SGD` nếu OCI trả SGD và điền xác nhận thủ công nếu OSP của tài khoản dịch vụ không dùng được. Nếu Cost Analysis đã ghi nhận khoản lịch sử, quản trị viên xác minh từng dòng rồi thêm baseline. Giữ cấu hình đích, retry, `STATE_DIR` và tích hợp Discord đang dùng. Mục tiêu hiện tại gồm `VM.Standard.A1.Flex`, 1 OCPU, 6 GB RAM, boot 50 GB và một instance. Kiểm tra route Discord bằng `check-notify` ở mục 4 nếu thay credential. [Các biến xác nhận PAYG và baseline](ENV_SETUP.md#2-xác-minh-payg-và-cấu-hình-billing)
-
-```bash
-sudo install -m 0755 target/release/oci-arm-catcher /usr/local/bin/oci-arm-catcher.new
-sudo mv /usr/local/bin/oci-arm-catcher.new /usr/local/bin/oci-arm-catcher
-sudoedit /etc/oci-arm-catcher/catcher.env
-
-catcher_cli() {
-  sudo -u oci-arm-catcher env STATE_DIRECTORY="$catcher_state" \
-    /usr/local/bin/oci-arm-catcher \
-    --env-file /etc/oci-arm-catcher/catcher.env \
-    --oci-config /etc/oci-arm-catcher/oci.config "$@"
+catcher() {
+  sudo -u oci-arm-catcher env -u OCI_ARM_CATCHER_ENDPOINT STATE_DIRECTORY=/var/lib/oci-arm-catcher \
+    /usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env \
+      --oci-config /etc/oci-arm-catcher/oci.config "$@"
 }
-catcher_cli dry-run
+catcher status
+catcher check
+catcher list-instances
 ```
 
-Nếu journal hiện là `cost_risk`, kiểm tra nguyên nhân trong journal hệ thống và Cost Analysis trước khi chạy `resume`. Lệnh khóa journal, xác minh lại subscription, image, subnet, quota và mẫu chi phí mới, rồi chỉ gỡ trạng thái dừng khi đạt. Khi đã có instance phù hợp, lệnh tính quota cho phần còn thiếu. Nếu `dry-run` báo hết quota vì giả định phải tạo đủ instance mới, đối chiếu instance và pending token với OCI trước khi dùng `resume`. Lệnh giữ run ID, bộ đếm, pending token, thông báo và con trỏ gửi. Nếu thời lượng cũ đã hết, lệnh mở một cửa sổ thời lượng mới và giữ nguyên giới hạn tổng số lần thử.
+The upgrade reads the existing `hunt.json` and `notify.json` in place. The original run ID, request token, events and notification cursor remain available. New journals are created under `operations/`. If status shows `unresolved=true`, reconcile that operation before starting a new worker. Keep the OCI manual PAYG attestation and the exact SGD approvals in `catcher.env`. If verification fails or the attestation has expired, resolve it against the OCI Console before continuing.
+
+### Select and verify the live resize target
+
+Choose the OCID printed by `list-instances` and confirm it in OCI Console. Run the following in the same Bash shell. For an existing resize configuration, use `sudoedit /etc/oci-arm-catcher/catcher.env` to set the same values and omit the append command.
 
 ```bash
-# Chỉ chạy dòng này với journal cost_risk sau khi đã xử lý nguyên nhân dừng.
-catcher_cli resume
-sudo systemctl start oci-arm-catcher-notify.timer
-sudo systemctl restart oci-arm-catcher.service
-sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher.service -f
+read -r -p 'Verified instance OCID: ' resize_instance
+[[ "$resize_instance" =~ ^ocid1\.instance\.[A-Za-z0-9._-]+$ ]]
+sudo -u oci-arm-catcher oci --config-file /etc/oci-arm-catcher/oci.config \
+  --region ap-singapore-1 compute instance get --instance-id "$resize_instance" \
+  --query 'data.{id:id,compartment:"compartment-id",ad:"availability-domain",shape:shape,state:"lifecycle-state",config:"shape-config"}'
+
+if ! sudo grep -qE '^[[:space:]]*(export[[:space:]]+)?RESIZE_' /etc/oci-arm-catcher/catcher.env; then
+  printf '\nRESIZE_INSTANCE_ID=%s\nRESIZE_TARGET_OCPUS=2\nRESIZE_TARGET_MEMORY_GB=12\nRESIZE_RETRY_INTERVAL=285\nRESIZE_MAX_RUNTIME_SECONDS=2592000\nRESIZE_MAX_ATTEMPTS=9095\n' \
+    "$resize_instance" | sudo tee -a /etc/oci-arm-catcher/catcher.env >/dev/null
+else
+  sudoedit /etc/oci-arm-catcher/catcher.env
+fi
+
+catcher billing
+catcher resize --dry-run
+sudo systemd-run --wait --pipe --collect --unit=oci-arm-catcher-check-notify \
+  -p User=oci-arm-catcher -p Group=oci-arm-catcher \
+  -p LoadCredential=mcp-token:/etc/oci-arm-catcher/mcp-token \
+  /usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env check-notify
+sudo systemctl enable --now oci-arm-catcher-billing.timer oci-arm-catcher-notify.timer
+sudo systemctl list-timers 'oci-arm-catcher-*'
 ```
 
-Chỉ restart hunt sau khi xác minh thành công. Nếu `resume` báo còn thời gian backoff, chờ mốc retry đã lưu. Nếu token gần hết hạn và chưa tìm thấy instance phù hợp, đối chiếu tên, tag `oci-arm-catcher-request` (SHA-256 của token), AD, volumes và OCI Audit. Quy trình đối chiếu này cũng áp dụng cho lỗi nghiêm trọng hoặc khi muốn đổi cấu hình đích. Nếu cần bắt đầu hunt mới sau khi đối chiếu, lưu cả `hunt.json` và `notify.json` cùng nhau để giữ lịch sử và xử lý outbox cũ.
+Read the preview before approving. It must show the verified instance OCID, its actual current state, a 2 OCPU and 12 GB target, the existing 100 GB boot volume, and a successful posted cost check. The resize service can cause an OCI reboot. Schedule the interruption before starting it.
 
-### Rollback
-
-Khôi phục binary và env đã sao lưu, giữ journal và con trỏ thông báo mới nhất. Snapshot cũ có thể thiếu một lần tạo đã gửi hoặc một thông báo đã giao. Chỉ dùng snapshot sau khi đã đối chiếu với OCI và Discord Notify. Trên VPS cần xác nhận thủ công hoặc billing SGD, giữ provisioner ở trạng thái dừng sau khi rollback về bản chỉ hỗ trợ PAYG qua OSP với billing USD.
+### After operator approval only
 
 ```bash
-sudo systemctl stop oci-arm-catcher-notify.timer
-sudo systemctl stop oci-arm-catcher.service oci-arm-catcher-notify.service
-sudo cp -a "$catcher_backup/oci-arm-catcher" /usr/local/bin/oci-arm-catcher.rollback
-sudo mv /usr/local/bin/oci-arm-catcher.rollback /usr/local/bin/oci-arm-catcher
-sudo cp -a "$catcher_backup/catcher.env" /etc/oci-arm-catcher/catcher.env
-sudo systemctl start oci-arm-catcher-notify.timer
+sudo systemctl start oci-arm-catcher-resize.service
+sudo systemctl status oci-arm-catcher-resize.service
+sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher-resize.service -f
 ```
 
-Với lần gửi Discord đang dở, dừng timer và worker rồi sao lưu `notify.json`. Nhờ chủ Discord Notify tra key từ `run_id` và `offset` trên endpoint đã nhận lần gửi. Khi họ xác nhận đúng job, giữ nguyên `run_id`, `offset` và `submitted=true`, điền `endpoint` và `job_id` dạng số rồi đặt `notification_id=null`. Nếu họ xác nhận chưa từng nhận lần gửi, đặt `submitted=false` và các trường `endpoint`, `job_id`, `notification_id` thành `null` để timer thử lại cùng key. Giữ file thuộc user dịch vụ với mode `0600`. Khi server chưa xác nhận được, giữ nguyên con trỏ để tránh gửi trùng.
+### Roll back the binary and packaged units
+
+Use the private backup path printed above. Preserve the current journals and notification state. Restoring older journal copies after a cloud operation can lose intent or delivery state. Review the latest `status` output before rollback and keep all mutation services stopped until any pending request is reconciled and current billing and quotas are verified by a guarded binary.
+
+```bash
+: "${backup:?Set backup to the private directory printed during upgrade}"
+catcher status
+sudo systemctl stop oci-arm-catcher-billing.timer oci-arm-catcher-notify.timer
+sudo systemctl stop oci-arm-catcher-resize.service oci-arm-catcher.service \
+  oci-arm-catcher-billing.service oci-arm-catcher-notify.service 'oci-arm-catcher-hunt@*.service'
+sudo systemctl disable oci-arm-catcher-billing.timer
+sudo mkdir -p "$backup/upgrade-units"
+for unit in oci-arm-catcher-resize.service oci-arm-catcher-hunt@.service \
+  oci-arm-catcher-billing.service oci-arm-catcher-billing.timer
+do
+  sudo mv "/etc/systemd/system/$unit" "$backup/upgrade-units/$unit"
+  if sudo test -e "$backup/units/$unit"; then
+    sudo cp -a "$backup/units/$unit" "/etc/systemd/system/$unit"
+  fi
+done
+sudo install -o root -g root -m 0755 "$backup/binary" /usr/local/bin/oci-arm-catcher.old
+sudo mv -T /usr/local/bin/oci-arm-catcher.old /usr/local/bin/oci-arm-catcher
+sudo systemctl daemon-reload
+sudo /usr/local/bin/oci-arm-catcher --version
+```
+
+Keep OCI Cost Analysis and Budget alerts active during rollback. The legacy binary can deliver only the legacy outbox. Keep newer outboxes until a compatible notifier is restored.
+
+## 7. Manage operations and recover
+
+Use `catcher` as defined above. `prepare --operation-id NAME` saves a hunt. `resize --prepare --operation-id NAME` records the live starting shape and attached boot volume. Preparation starts the journal's runtime window. `run` or `resize` continues that operation with the same profile and configuration. Use a fresh operation ID and display name for a subsequent hunt.
+
+```bash
+catcher dry-run --operation-id second-hunt
+catcher prepare --operation-id second-hunt
+sudo systemctl start oci-arm-catcher-hunt@second-hunt.service
+sudo systemctl stop oci-arm-catcher-hunt@second-hunt.service
+sudo systemctl stop oci-arm-catcher-resize.service
+catcher status --operation-id second-hunt
+catcher archive --operation-id legacy
+```
+
+A stop ends the local worker. A request already sent to OCI can still finish. The state-directory lock serializes local workers. All mutation workers for the same tenancy on this host must share the state directory. OCI Console, separate hosts, the OCI CLI and other clients can change resources while the worker runs. Pause those changes during a guarded operation.
+
+For a different authorized account, choose its own OCI signing profile and a private env file with that account's compartment, subscription and billing policy. For example, use the following preflight.
+
+```bash
+sudo -u oci-arm-catcher env -u OCI_ARM_CATCHER_ENDPOINT STATE_DIRECTORY=/var/lib/oci-arm-catcher \
+  /usr/local/bin/oci-arm-catcher --oci-config /etc/oci-arm-catcher/oci.config \
+  --profile SECOND --env-file /etc/oci-arm-catcher/second.env dry-run --operation-id second-account-hunt
+```
+
+When sharing state, the notifier processes all queued notices using its configured Discord route. Only share it between accounts authorized to send to that route. The supplied systemd units use the existing default env file and signing profile. Use systemd drop-ins with the profile-specific command for additional background workers.
+
+A confirmed capacity rejection can retry within the configured limits. If an OCI response was lost or ambiguous, retain the journal and request metadata. For resize, `catcher resume --operation-id resize` checks live OCI and completes the journal when it verifies the target CPU and RAM, unchanged boot volume and `RUNNING`. If OCI Audit or Support confirms the request was rejected and cannot still execute, `catcher resolve-rejected --operation-id resize` records that review after it verifies the original shape, ETag, boot volume and current guards. That closes the old operation. To try again, choose a new ID. If OCI cannot establish the outcome, leave the request pending. For an uncertain launch the worker can adopt the exact tagged instance. For a launch proven rejected by OCI Audit or Support, use `catcher resolve-rejected --operation-id legacy` (or the named hunt ID) to record the review. This verifies that no instance matches the pending request and retains its request metadata.
+
+Use `catcher billing` to check costs immediately. After reviewing and resolving a confirmed charge, `catcher billing --review` rechecks OCI and can clear the persisted blocking incident. It never edits the baseline. After clearing the incident, use `catcher resume --operation-id NAME` to recheck the operation before restarting it. Keep reviewed baseline approvals exact. Review changes to hunt approvals separately when the existing journal pins a different baseline.
+
+The billing timer defaults to every six hours. Use `sudo systemctl edit oci-arm-catcher-billing.timer` to set another interval, for example:
+
+```ini
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 00/12:00:00 UTC
+```
+
+Then run `sudo systemctl daemon-reload` and `sudo systemctl restart oci-arm-catcher-billing.timer`. The notify timer uses the existing MCP configuration and retains the idempotency key and job ID until the server confirms delivery. After 48 hours without a verified posted observation, the billing worker queues an unavailable-data notice. It queues an additional notice when a previously clear account reports an unapproved charge.

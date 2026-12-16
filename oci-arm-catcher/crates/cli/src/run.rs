@@ -7,23 +7,121 @@ use crate::args::{Args, Command, CommonArgs, DiscoverArgs, LaunchArgs};
 use crate::exit::UsageError;
 use crate::hunt::Mode;
 use crate::settings::{self, EnvFile};
-use crate::{hunt, mcp, state};
+use crate::{billing, hunt, mcp, resize, state};
 
 pub fn run(args: &Args) -> Result<()> {
     let (env_path, file) = settings::load_env_file(&args.common)?;
+    let common = &args.common;
+    let operation = common.operation_id.as_deref();
+    let hunt_id = operation.unwrap_or("legacy");
     match &args.command {
-        None => catch(&args.launch, &args.common, &file, Mode::Run),
+        None => catch(&args.launch, common, &file, Mode::Run, hunt_id),
         Some(Command::Run(launch)) => {
-            catch(&launch.or(&args.launch), &args.common, &file, Mode::Run)
+            catch(&launch.or(&args.launch), common, &file, Mode::Run, hunt_id)
         }
-        Some(Command::DryRun(launch)) => {
-            catch(&launch.or(&args.launch), &args.common, &file, Mode::DryRun)
+        Some(Command::Prepare(launch)) => {
+            let id = operation.context("prepare requires --operation-id")?;
+            catch(&launch.or(&args.launch), common, &file, Mode::Prepare, id)
         }
-        Some(Command::Resume(launch)) => {
-            catch(&launch.or(&args.launch), &args.common, &file, Mode::Resume)
+        Some(Command::DryRun(launch)) => catch(
+            &launch.or(&args.launch),
+            common,
+            &file,
+            Mode::DryRun,
+            hunt_id,
+        ),
+        Some(Command::Resume(launch) | Command::ResolveRejected(launch)) => {
+            let (id, mode) = if matches!(&args.command, Some(Command::ResolveRejected(_))) {
+                (
+                    operation.context("resolve-rejected requires --operation-id")?,
+                    Mode::ResolveRejected,
+                )
+            } else {
+                (hunt_id, Mode::Resume)
+            };
+            let dir = state::directory(&file)?;
+            let path = state::operation(&dir, id, false)?;
+            let s =
+                state::read::<state::State>(&path)?.context("operation journal does not exist")?;
+            if s.is_resize() {
+                resize::run(&regional_client(common, &file)?, &file, mode, id)
+            } else {
+                catch(&launch.or(&args.launch), common, &file, mode, id)
+            }
         }
-        Some(Command::Check) => check(&args.common),
-        Some(Command::Discover(discover)) => self::discover(discover, &args.common, &file),
+        Some(Command::ListInstances) => resize::list(&regional_client(common, &file)?, &file),
+        Some(Command::Resize { dry_run, prepare }) => resize::run(
+            &regional_client(common, &file)?,
+            &file,
+            if *dry_run {
+                Mode::DryRun
+            } else if *prepare {
+                Mode::Prepare
+            } else {
+                Mode::Run
+            },
+            operation.unwrap_or("resize"),
+        ),
+        Some(Command::Status) => {
+            let dir = state::directory(&file)?;
+            let paths = if let Some(id) = operation {
+                vec![(id.into(), state::operation(&dir, id, false)?)]
+            } else {
+                state::operations(&dir)?
+            };
+            for (id, path) in paths {
+                if let Some(s) = state::read::<state::State>(&path)? {
+                    println!(
+                        "{id} kind={} state={} attempts={} unresolved={} archived={}",
+                        if s.is_resize() { "resize" } else { "hunt" },
+                        crate::ui::identifier(s.ended.as_deref().unwrap_or("open")),
+                        s.attempts,
+                        s.unresolved(),
+                        s.archived
+                    );
+                    if let Some((started, request_id)) = s
+                        .pending
+                        .as_ref()
+                        .map(|p| (p.started, p.request_id.as_deref()))
+                        .or_else(|| {
+                            s.resize
+                                .as_ref()?
+                                .pending
+                                .as_ref()
+                                .map(|p| (p.started, p.request_id.as_deref()))
+                        })
+                    {
+                        println!(
+                            "  pending_since={} opc_request_id={}",
+                            state::timestamp(started),
+                            crate::ui::identifier(request_id.unwrap_or("-"))
+                        );
+                    }
+                } else if operation.is_some() {
+                    anyhow::bail!("operation journal does not exist");
+                }
+            }
+            Ok(())
+        }
+        Some(Command::Archive) => {
+            let id = operation.context("archive requires --operation-id")?;
+            let dir = state::directory(&file)?;
+            let _lock = state::lock(&dir, "hunt.lock")?;
+            let path = state::operation(&dir, id, false)?;
+            let mut s =
+                state::read::<state::State>(&path)?.context("operation journal does not exist")?;
+            ensure!(
+                s.version == 1 && s.ended.is_some() && !s.unresolved(),
+                "archive requires a resolved terminal operation"
+            );
+            s.archived = true;
+            state::write(&path, &s)
+        }
+        Some(Command::Billing { review }) => {
+            billing::poll(&regional_client(common, &file)?, &file, *review)
+        }
+        Some(Command::Check) => check(common),
+        Some(Command::Discover(discover)) => self::discover(discover, common, &file),
         Some(Command::CheckNotify) => mcp::check(&file, env_path.as_deref()),
         Some(Command::Notify) => mcp::flush(&file, env_path.as_deref()),
     }
@@ -42,8 +140,18 @@ fn client(common: &CommonArgs) -> Result<Client> {
     oci_arm_catcher_core::connect(&profile).context("could not configure OCI request signing")
 }
 
-fn catch(launch: &LaunchArgs, common: &CommonArgs, file: &EnvFile, mode: Mode) -> Result<()> {
+fn catch(
+    launch: &LaunchArgs,
+    common: &CommonArgs,
+    file: &EnvFile,
+    mode: Mode,
+    id: &str,
+) -> Result<()> {
     let plan = settings::plan(launch, file)?;
+    hunt::run(&regional_client(common, file)?, &plan, file, mode, id)
+}
+
+fn regional_client(common: &CommonArgs, file: &EnvFile) -> Result<Client> {
     let client = client(common)?;
     let region =
         settings::pick(None, file, "REGION")?.unwrap_or_else(|| "ap-singapore-1".to_owned());
@@ -51,7 +159,7 @@ fn catch(launch: &LaunchArgs, common: &CommonArgs, file: &EnvFile, mode: Mode) -
         client.region() == region,
         "configured REGION must match the OCI profile"
     );
-    hunt::run(&client, &plan, file, mode)
+    Ok(client)
 }
 
 fn check(common: &CommonArgs) -> Result<()> {

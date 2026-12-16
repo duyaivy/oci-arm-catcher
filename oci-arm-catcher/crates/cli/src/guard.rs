@@ -97,7 +97,7 @@ struct Availability {
     fractional_availability: Option<f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
 pub struct Usage {
     pub ocpus: f64,
     pub memory: f64,
@@ -126,7 +126,7 @@ pub fn validate_request(plan: &Plan, count: u64) -> Result<()> {
         CostRisk("memory does not meet A1 shape bounds")
     );
     let count = count as f64;
-    check_limits(&Usage::default(), d, count)?;
+    check_limits(Usage::default(), launch_resources(d, count))?;
     ensure!(
         valid_ocid(&d.compartment_id, "compartment") || valid_ocid(&d.compartment_id, "tenancy"),
         "invalid compartment OCID"
@@ -198,18 +198,78 @@ pub fn subscription(
     )
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+enum Scope {
+    #[serde(rename = "AD")]
+    Ad,
+    #[serde(rename = "REGION")]
+    Region,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Definition {
+    name: String,
+    scope_type: Scope,
+}
+
+fn definitions(client: &Client, service: &str) -> Result<Vec<Definition>> {
+    client
+        .list(
+            "limits",
+            &format!(
+                "/20190729/limitDefinitions?compartmentId={}&serviceName={service}",
+                client.tenancy()
+            ),
+        )
+        .context(OciOperation("Limits.ListLimitDefinitions"))
+}
+
+fn scope(definitions: &[Definition], name: &str) -> Result<Scope> {
+    let mut matching = definitions
+        .iter()
+        .filter(|definition| definition.name == name);
+    let first = matching
+        .next()
+        .context(CostRisk("applicable quota definition is missing"))?;
+    ensure!(
+        matching.next().is_none(),
+        CostRisk("quota definition is ambiguous")
+    );
+    Ok(first.scope_type)
+}
+
 fn limit(
     client: &Client,
     compartment: &str,
-    ad: &str,
+    ad: Option<&str>,
     service: &str,
     name: &str,
-) -> Result<Availability> {
+) -> Result<(f64, f64)> {
     use oci_arm_catcher_core::client::query_value;
-    client.get("limits", &format!(
-        "/20190729/services/{service}/limits/{name}/resourceAvailability?compartmentId={compartment}&availabilityDomain={}",
-        query_value(ad)
-    )).context(OciOperation("Limits.GetResourceAvailability"))
+    let mut path = format!(
+        "/20190729/services/{service}/limits/{name}/resourceAvailability?compartmentId={compartment}"
+    );
+    if let Some(ad) = ad {
+        path.push_str(&format!("&availabilityDomain={}", query_value(ad)));
+    }
+    let observed: Availability = client
+        .get("limits", &path)
+        .context(OciOperation("Limits.GetResourceAvailability"))?;
+    Ok((
+        finite(
+            observed
+                .fractional_usage
+                .or(observed.used.map(|u| u as f64)),
+        )?,
+        finite(
+            observed
+                .fractional_availability
+                .or(observed.available.map(|u| u as f64)),
+        )?,
+    ))
 }
 
 fn finite(value: Option<f64>) -> Result<f64> {
@@ -218,17 +278,226 @@ fn finite(value: Option<f64>) -> Result<f64> {
     })
 }
 
-fn check_limits(usage: &Usage, d: &LaunchDetails, count: f64) -> Result<()> {
+impl Usage {
+    pub fn plus(self, rhs: Self) -> Self {
+        Self {
+            ocpus: self.ocpus + rhs.ocpus,
+            memory: self.memory + rhs.memory,
+            volumes: self.volumes + rhs.volumes,
+        }
+    }
+
+    pub fn includes(self, rhs: Self) -> bool {
+        self.ocpus >= rhs.ocpus && self.memory >= rhs.memory && self.volumes >= rhs.volumes
+    }
+}
+
+fn check_limits(usage: Usage, delta: Usage) -> Result<()> {
     ensure!(
-        usage.ocpus + f64::from(d.shape_config.ocpus) * count <= OCPU
-            && usage.memory + f64::from(d.shape_config.memory_in_gbs) * count <= MEMORY
-            && usage.volumes
-                + d.source_details.boot_volume_size_in_gbs.unwrap_or(50) as f64 * count
-                <= STORAGE,
+        (Usage {
+            ocpus: OCPU,
+            memory: MEMORY,
+            volumes: STORAGE
+        })
+        .includes(usage.plus(delta)),
         CostRisk(
             "requested resources exceed the tenancy ceiling of 2 OCPU, 12 GB RAM or 100 GB boot + block"
         )
     );
+    Ok(())
+}
+
+pub fn launch_resources(d: &LaunchDetails, count: f64) -> Usage {
+    Usage {
+        ocpus: f64::from(d.shape_config.ocpus) * count,
+        memory: f64::from(d.shape_config.memory_in_gbs) * count,
+        volumes: d.source_details.boot_volume_size_in_gbs.unwrap_or(50) as f64 * count,
+    }
+}
+
+pub fn domains(client: &Client) -> Result<Vec<String>> {
+    let domains: Vec<_> = client
+        .availability_domains()
+        .context(OciOperation("Identity.ListAvailabilityDomains"))?
+        .into_iter()
+        .map(|ad| ad.name)
+        .collect();
+    ensure!(
+        !domains.is_empty()
+            && domains.iter().all(|ad| !ad.is_empty())
+            && domains
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == domains.len(),
+        CostRisk("home-region availability domains could not be verified")
+    );
+    Ok(domains)
+}
+
+pub fn verify_compartment(client: &Client, compartment: &str) -> Result<()> {
+    if compartment == client.tenancy() {
+        return Ok(());
+    }
+    ensure!(
+        valid_ocid(compartment, "compartment"),
+        CostRisk("compartment is outside the signing tenancy")
+    );
+    let active: Vec<Value> = client.list("identity", &format!(
+        "/20160918/compartments?compartmentId={}&compartmentIdInSubtree=true&accessLevel=ACCESSIBLE&lifecycleState=ACTIVE",
+        client.tenancy()
+    )).context(OciOperation("Identity.ListCompartments"))?;
+    ensure!(
+        active
+            .iter()
+            .any(|entry| entry["id"] == compartment && entry["lifecycleState"] == "ACTIVE"),
+        CostRisk("target compartment was not verified in the signing tenancy")
+    );
+    Ok(())
+}
+
+pub fn resources(
+    client: &Client,
+    compartment: &str,
+    ad: Option<&str>,
+    requested: Usage,
+    existing: Usage,
+) -> Result<Usage> {
+    verify_compartment(client, compartment)?;
+    let domains = domains(client)?;
+    ensure!(
+        ad.is_none_or(|ad| domains.iter().any(|name| name == ad)),
+        CostRisk("target availability domain could not be verified in the home region")
+    );
+    let compute = definitions(client, "compute")?;
+    let storage = definitions(client, "block-storage")?;
+    let storage_scope = scope(&storage, "total-storage-gb")?;
+    ensure!(
+        storage_scope != Scope::Other,
+        CostRisk("unsupported storage quota scope")
+    );
+    let mut usage = Usage::default();
+    for (service, name, regional, kind, delta, current, total) in [
+        (
+            "compute",
+            "standard-a1-core-count",
+            Some("standard-a1-core-regional-count"),
+            Scope::Ad,
+            requested.ocpus,
+            existing.ocpus,
+            &mut usage.ocpus,
+        ),
+        (
+            "compute",
+            "standard-a1-memory-count",
+            Some("standard-a1-memory-regional-count"),
+            Scope::Ad,
+            requested.memory,
+            existing.memory,
+            &mut usage.memory,
+        ),
+        (
+            "block-storage",
+            "total-storage-gb",
+            None,
+            storage_scope,
+            requested.volumes,
+            existing.volumes,
+            &mut usage.volumes,
+        ),
+    ] {
+        if regional.is_some() {
+            ensure!(
+                scope(&compute, name)? == kind,
+                CostRisk("unexpected A1 quota scope")
+            );
+        }
+        if kind == Scope::Ad {
+            for domain in &domains {
+                let root = limit(client, client.tenancy(), Some(domain), service, name)?;
+                *total += root.0;
+                if ad == Some(domain) {
+                    check_availability(
+                        client,
+                        compartment,
+                        Some(domain),
+                        service,
+                        name,
+                        root,
+                        delta,
+                        current,
+                    )?;
+                }
+            }
+        } else {
+            let root = limit(client, client.tenancy(), None, service, name)?;
+            *total = root.0;
+            check_availability(
+                client,
+                compartment,
+                None,
+                service,
+                name,
+                root,
+                delta,
+                current,
+            )?;
+        }
+        if let Some(regional) = regional {
+            ensure!(
+                scope(&compute, regional)? == Scope::Region,
+                CostRisk("unexpected regional A1 quota scope")
+            );
+            let root = limit(client, client.tenancy(), None, service, regional)?;
+            ensure!(
+                (root.0 - *total).abs() < 1e-8,
+                CostRisk("regional and AD A1 usage disagree")
+            );
+            check_availability(
+                client,
+                compartment,
+                None,
+                service,
+                regional,
+                root,
+                delta,
+                current,
+            )?;
+        }
+    }
+    check_limits(usage, requested)?;
+    Ok(usage)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_availability(
+    client: &Client,
+    compartment: &str,
+    ad: Option<&str>,
+    service: &str,
+    name: &str,
+    root: (f64, f64),
+    delta: f64,
+    existing: f64,
+) -> Result<()> {
+    let target = if compartment == client.tenancy() {
+        root
+    } else {
+        limit(client, compartment, ad, service, name)?
+    };
+    ensure!(
+        root.0 >= target.0 && target.0 >= existing,
+        CostRisk(
+            "tenancy and compartment quota usage cannot be reconciled with the selected instance"
+        )
+    );
+    if root.1.min(target.1) < delta {
+        return Err(
+            anyhow::Error::new(CostRisk("requested resources exceed available OCI quota")).context(
+                format!("Limits.GetResourceAvailability: {name} available is below {delta}"),
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -238,16 +507,6 @@ pub fn preflight(
     os_version: &str,
     remaining: u64,
 ) -> Result<Usage> {
-    let domains: Vec<_> = client
-        .availability_domains()
-        .context(OciOperation("Identity.ListAvailabilityDomains"))?
-        .into_iter()
-        .map(|ad| ad.name)
-        .collect();
-    ensure!(
-        domains.contains(&d.availability_domain),
-        CostRisk("launch availability domain could not be verified in the home region")
-    );
     let subnet: Value = client
         .get(
             "iaas",
@@ -284,49 +543,50 @@ pub fn preflight(
         )
         .context(OciOperation("Compute.GetImageShapeCompatibilityEntry"))?;
 
-    let mut usage = Usage::default();
-    for (service, name, requested, ceiling) in [
-        (
-            "compute",
-            "standard-a1-core-count",
-            f64::from(d.shape_config.ocpus),
-            &mut usage.ocpus,
-        ),
-        (
-            "compute",
-            "standard-a1-memory-count",
-            f64::from(d.shape_config.memory_in_gbs),
-            &mut usage.memory,
-        ),
-        (
-            "block-storage",
-            "total-storage-gb",
-            d.source_details.boot_volume_size_in_gbs.unwrap_or(50) as f64,
-            &mut usage.volumes,
-        ),
-    ] {
-        for ad in &domains {
-            let root = limit(client, client.tenancy(), ad, service, name)?;
-            *ceiling += finite(root.fractional_usage.or(root.used.map(|u| u as f64)))?;
-            if ad == &d.availability_domain {
-                let target = if d.compartment_id == client.tenancy() {
-                    root
-                } else {
-                    limit(client, &d.compartment_id, ad, service, name)?
-                };
-                ensure!(
-                    finite(
-                        target
-                            .fractional_availability
-                            .or(target.available.map(|u| u as f64))
-                    )? >= if remaining == 0 { 0.0 } else { requested },
-                    CostRisk("requested resources exceed the target compartment or AD quota")
-                );
-            }
-        }
-    }
-    check_limits(&usage, d, remaining as f64)?;
-    Ok(usage)
+    resources(
+        client,
+        &d.compartment_id,
+        Some(&d.availability_domain),
+        launch_resources(d, remaining as f64),
+        Usage::default(),
+    )
+}
+
+pub fn boot_volume(
+    client: &Client,
+    compartment: &str,
+    ad: &str,
+    id: &str,
+) -> Result<(String, u64)> {
+    use oci_arm_catcher_core::client::query_value;
+    let attachments: Vec<Value> = client.list("iaas", &format!(
+        "/20160918/bootVolumeAttachments?compartmentId={compartment}&availabilityDomain={}&instanceId={id}",
+        query_value(ad)
+    )).context(OciOperation("Compute.ListBootVolumeAttachments"))?;
+    let mut attached = attachments
+        .iter()
+        .filter(|item| item["lifecycleState"] == "ATTACHED");
+    let boot = attached
+        .next()
+        .and_then(|item| item["bootVolumeId"].as_str())
+        .filter(|id| valid_ocid(id, "bootvolume"))
+        .context("RUNNING instance did not report an attached boot volume")?;
+    ensure!(
+        attached.next().is_none(),
+        "instance reported multiple attached boot volumes"
+    );
+    let volume: Value = client
+        .get("iaas", &format!("/20160918/bootVolumes/{boot}"))
+        .context(OciOperation("Blockstorage.GetBootVolume"))?;
+    let size = volume["sizeInGBs"]
+        .as_u64()
+        .filter(|size| *size > 0)
+        .context("could not verify actual boot volume size")?;
+    ensure!(
+        volume["vpusPerGB"] == 10 && !matches!(volume["isAutoTuneEnabled"], Value::Bool(true)),
+        CostRisk("could not verify Balanced 10 VPU/GB boot storage")
+    );
+    Ok((boot.into(), size))
 }
 
 fn validate_subnet(subnet: &Value, public: bool) -> Result<()> {

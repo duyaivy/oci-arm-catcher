@@ -1,9 +1,10 @@
 //! Read-only OCI Cost Analysis with a fixed, explicitly approved historical baseline.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use oci_arm_catcher_core::{Client, client::query_value};
+use oci_arm_catcher_core::{Client, Error, RetryReason, catcher, client::query_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use time::{
@@ -11,13 +12,14 @@ use time::{
     format_description::well_known::{Iso8601, Rfc3339},
 };
 
-use crate::guard::{CostRisk, valid_ocid};
+use crate::guard::{self, CostRisk, PaygAttestation, valid_ocid};
 use crate::settings::{EnvFile, pick};
-use crate::state::{sha256_hex, timestamp};
-use crate::ui::{OciOperation, identifier};
+use crate::state::{self, Notice, sha256_hex, timestamp};
+use crate::ui::{OciOperation, identifier, safe_error};
 
 const OPERATION: &str = "UsageApi.RequestSummarizedUsages";
-const WINDOW: &str = "completed UTC days this month, with at least three days of lookback";
+const WINDOW: &str = "62 completed UTC days; recent usage may still be delayed";
+const STALE_SECONDS: u64 = 172800;
 
 pub struct Monitor {
     currency: String,
@@ -90,14 +92,14 @@ impl Decimal {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Sample {
     currency: String,
     approved_rows: usize,
     charge: Option<Charge>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Charge {
     amount: Number,
     date: Option<String>,
@@ -209,10 +211,7 @@ impl Monitor {
     }
 
     pub fn observe(&self, client: &Client, now: u64) -> Result<Sample> {
-        let end =
-            OffsetDateTime::from_unix_timestamp(i64::try_from(now)?)?.replace_time(Time::MIDNIGHT);
-        let month = end.replace_day(1)?;
-        let start = month.min(end - Duration::days(3));
+        let (start, end) = window(now)?;
         ensure!(
             self.baseline_tenancy
                 .as_deref()
@@ -241,7 +240,7 @@ impl Monitor {
         let mut path = base.to_owned();
         let mut pages = HashSet::new();
         let mut matched = HashSet::new();
-        let mut has_zero = false;
+        let mut recent = false;
         let mut invalid = None;
         loop {
             let (result, next): (Value, _) = client
@@ -269,17 +268,19 @@ impl Monitor {
                         invalid = Some("response contains an invalid computedAmount".into());
                         continue;
                     };
-                    if decimal.digits.is_empty() {
-                        has_zero = true;
-                        continue;
-                    }
-                    if decimal.negative {
-                        continue;
-                    }
-                    if let Some(key) = cost_key(row, start, end)
-                        && self.approved.get(&key) == Some(&decimal)
-                        && matched.insert(key)
-                    {
+                    let day = actual_day(row, start, end);
+                    let approved = cost_key(row, start, end).is_some_and(|key| {
+                        self.approved.get(&key) == Some(&decimal) && matched.insert(key)
+                    });
+                    if decimal.digits.is_empty() || decimal.negative || approved {
+                        if let Some(day) = day {
+                            recent |= !decimal.negative && day >= end - Duration::days(3);
+                        } else {
+                            invalid = Some(
+                                "response contains a row outside the requested UTC day boundaries"
+                                    .into(),
+                            );
+                        }
                         continue;
                     }
                     return Ok(Sample {
@@ -312,8 +313,10 @@ impl Monitor {
             );
         }
         ensure!(
-            has_zero || !matched.is_empty(),
-            CostRisk("UsageApi.RequestSummarizedUsages returned no usable actual cost rows")
+            recent,
+            CostRisk(
+                "UsageApi.RequestSummarizedUsages returned empty, delayed or incomplete posted cost data"
+            )
         );
         Ok(Sample {
             currency: self.currency.clone(),
@@ -329,15 +332,23 @@ fn row_utc(row: &Value, key: &str) -> Option<OffsetDateTime> {
         .map(|time| time.to_offset(UtcOffset::UTC))
 }
 
-fn cost_key(row: &Value, start: OffsetDateTime, end: OffsetDateTime) -> Option<CostKey> {
+fn window(now: u64) -> Result<(OffsetDateTime, OffsetDateTime)> {
+    let end =
+        OffsetDateTime::from_unix_timestamp(i64::try_from(now)?)?.replace_time(Time::MIDNIGHT);
+    Ok((end - Duration::days(62), end))
+}
+
+fn actual_day(row: &Value, start: OffsetDateTime, end: OffsetDateTime) -> Option<OffsetDateTime> {
     let day = row_utc(row, "timeUsageStarted")?;
-    if day < start
-        || day >= end
-        || day.time() != Time::MIDNIGHT
-        || day + Duration::DAY != row_utc(row, "timeUsageEnded")?
-    {
-        return None;
-    }
+    (day >= start
+        && day < end
+        && day.time() == Time::MIDNIGHT
+        && day + Duration::DAY == row_utc(row, "timeUsageEnded")?)
+    .then_some(day)
+}
+
+fn cost_key(row: &Value, start: OffsetDateTime, end: OffsetDateTime) -> Option<CostKey> {
+    let day = actual_day(row, start, end)?;
     let resource_id = match &row["resourceId"] {
         Value::Null => None,
         Value::String(id) if id.is_empty() => None,
@@ -351,9 +362,223 @@ fn cost_key(row: &Value, start: OffsetDateTime, end: OffsetDateTime) -> Option<C
     })
 }
 
+pub fn sample(
+    client: &Client,
+    monitor: Option<&Monitor>,
+    required: bool,
+    now: u64,
+) -> Result<Option<Sample>> {
+    let Some(monitor) = monitor else {
+        ensure!(
+            !required,
+            CostRisk("billing verification requires BILLING_MONITOR_ENABLED=true")
+        );
+        return Ok(None);
+    };
+    match monitor.observe(client, now) {
+        Ok(sample) => Ok(Some(sample)),
+        Err(error) if !required && !monitor.has_baseline() && retryable(&error).is_none() => {
+            crate::hunt::log(&format!("phase=billing {}", safe_error(&error)));
+            Ok(None)
+        }
+        Err(error) if retryable(&error).is_some() || error.is::<CostRisk>() => Err(error),
+        Err(error) => Err(error.context(CostRisk("OCI billing verification failed"))),
+    }
+}
+
+pub fn retryable(error: &anyhow::Error) -> Option<RetryReason> {
+    error
+        .downcast_ref::<Error>()
+        .and_then(catcher::classify)
+        .filter(|reason| *reason != RetryReason::OutOfCapacity)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    run_id: String,
+    notices: Vec<Notice>,
+    started: u64,
+    last_success: Option<u64>,
+    last_sample: Option<Sample>,
+    blocking: Option<Sample>,
+    #[serde(default)]
+    legacy_cost_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    unavailable_alerted: bool,
+    quota_alerted: bool,
+}
+
+pub struct Account {
+    _lock: std::fs::File,
+    path: PathBuf,
+    journal: Journal,
+}
+
+impl Account {
+    pub fn open(base: &Path, client: &Client, now: u64) -> Result<Self> {
+        let monitors = base.join("monitor");
+        state::mkdir(&monitors)?;
+        let dir = monitors.join(client.tenancy());
+        state::mkdir(&dir)?;
+        let lock = state::lock(&dir, "billing.lock")?;
+        let path = dir.join("billing.json");
+        let journal = if let Some(journal) = state::read::<Journal>(&path)? {
+            journal
+        } else {
+            let mut journal = Journal {
+                run_id: catcher::random_token(),
+                notices: Vec::new(),
+                started: now,
+                last_success: None,
+                last_sample: None,
+                blocking: None,
+                legacy_cost_hold: false,
+                last_error: None,
+                unavailable_alerted: false,
+                quota_alerted: false,
+            };
+            if let Some(legacy) = state::read::<state::State>(&base.join("hunt.json"))?
+                && legacy.ended.as_deref() == Some("cost_risk")
+                && legacy
+                    .tenancy
+                    .as_deref()
+                    .is_none_or(|id| id == client.tenancy())
+            {
+                journal.blocking = legacy.billing_sample.filter(Sample::has_charge);
+                journal.legacy_cost_hold = legacy.billing_usd.is_some_and(|amount| amount > 0.0);
+                if journal.blocking.is_some() || journal.legacy_cost_hold {
+                    state::write(&path, &journal)?;
+                }
+            }
+            journal
+        };
+        Ok(Self {
+            _lock: lock,
+            path,
+            journal,
+        })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.journal.blocking.is_none() && !self.journal.legacy_cost_hold,
+            CostRisk(
+                "unapproved cost remains blocked; review the billing journal and run billing --review"
+            )
+        );
+        Ok(())
+    }
+
+    fn notice(&mut self, title: &str, summary: String) {
+        self.journal.notices.push(Notice {
+            status: "error".into(),
+            title: title.into(),
+            summary,
+        });
+    }
+
+    pub fn record(&mut self, sample: &Sample, now: u64) -> Result<()> {
+        self.journal.last_success = Some(now);
+        self.journal.last_sample = Some(sample.clone());
+        self.journal.unavailable_alerted = false;
+        self.journal.last_error = None;
+        if sample.has_charge() && self.journal.blocking.is_none() {
+            self.journal.blocking = Some(sample.clone());
+            self.notice("Unapproved OCI billing detected", sample.describe(now));
+        }
+        state::write(&self.path, &self.journal)
+    }
+}
+
+pub fn poll(client: &Client, file: &EnvFile, review: bool) -> Result<()> {
+    let dir = state::directory(file)?;
+    let now = state::now();
+    let mut account = Account::open(&dir, client, now)?;
+    let result = (|| {
+        let monitor =
+            Monitor::load(file)?.context("enable BILLING_MONITOR_ENABLED to poll posted costs")?;
+        let observed = monitor.observe(client, now)?;
+        account.record(&observed, now)?;
+        println!("{}", observed.describe(now));
+        observed.ensure_clear()?;
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        let failure = safe_error(error);
+        account.journal.last_error = Some(failure.clone());
+        if !account.journal.unavailable_alerted
+            && now.saturating_sub(
+                account
+                    .journal
+                    .last_success
+                    .unwrap_or(account.journal.started),
+            ) >= STALE_SECONDS
+        {
+            account.journal.unavailable_alerted = true;
+            account.notice("OCI billing verification unavailable", failure);
+        }
+    }
+    if let Some(t) = account.journal.last_success {
+        println!("Last verified posted observation: {}", timestamp(t));
+    }
+    if let Some(blocking) = &account.journal.blocking {
+        println!(
+            "Billing review required. {}",
+            blocking.describe(account.journal.last_success.unwrap_or(now))
+        );
+    }
+    let allowance = (|| {
+        let attestation = PaygAttestation::load(file)?;
+        let subscription = guard::subscription(client, attestation.as_ref(), now)?;
+        let usage = guard::resources(
+            client,
+            client.tenancy(),
+            None,
+            Default::default(),
+            Default::default(),
+        )?;
+        println!(
+            "Subscription: {}. {}",
+            subscription.label(),
+            usage.describe()
+        );
+        Ok(())
+    })();
+    match &allowance {
+        Ok(()) => account.journal.quota_alerted = false,
+        Err(error) if !account.journal.quota_alerted => {
+            account.journal.quota_alerted = true;
+            account.notice(
+                "OCI subscription or quota verification failed",
+                safe_error(error),
+            );
+        }
+        Err(_) => {}
+    }
+    if review && result.is_ok() && allowance.is_ok() {
+        account.journal.blocking = None;
+        account.journal.legacy_cost_hold = false;
+    }
+    state::write(&account.path, &account.journal)?;
+    result?;
+    allowance?;
+    account.check()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookback_covers_prior_months_and_excludes_the_current_utc_day() {
+        let now = OffsetDateTime::parse("2026-01-01T23:59:59Z", &Rfc3339)
+            .unwrap()
+            .unix_timestamp();
+        let (start, end) = window(now as u64).unwrap();
+        assert_eq!(start.date().to_string(), "2025-10-31");
+        assert_eq!(end.format(&Rfc3339).unwrap(), "2026-01-01T00:00:00Z");
+    }
 
     #[test]
     fn historical_amount_matches_exactly_without_rounding() {

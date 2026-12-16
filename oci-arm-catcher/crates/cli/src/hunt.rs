@@ -10,15 +10,14 @@ use oci_arm_catcher_core::{Client, Error, Instance, LaunchDetails, Plan, RetryRe
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::billing::{Monitor, Sample};
+use crate::billing::{self, Account, Monitor, Sample};
 use crate::guard::{self, CostRisk, PaygAttestation};
 use crate::settings::{EnvFile, pick};
 use crate::state::{self, Pending, State, now, sha256_hex, timestamp};
 use crate::ui::{OciOperation, identifier, safe_error};
 
 const DAY: u64 = 86400;
-const RETRY_TOKEN_WINDOW: u64 = DAY - 60;
-static STOP: AtomicBool = AtomicBool::new(false);
+pub static STOP: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn stop(_: libc::c_int) {
@@ -26,7 +25,7 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_signals() -> Result<()> {
+pub fn install_signals() -> Result<()> {
     // SAFETY: the handler only stores to a lock-free atomic. Each handler has C ABI.
     unsafe {
         for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -81,26 +80,38 @@ pub enum Mode {
     Run,
     DryRun,
     Resume,
+    Prepare,
+    ResolveRejected,
 }
 
-pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<()> {
+pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode, id: &str) -> Result<()> {
     let options = Options::load(file)?;
     let plan_errors = guard::validate_request(plan, options.count);
+    let dir = state::directory(file)?;
     if mode == Mode::DryRun {
+        let _lock = state::lock(&dir, "hunt.lock")?;
+        let path = state::operation(&dir, id, false)?;
+        state::check_other_operations(&dir, &path, client.tenancy())?;
+        let mut account = Account::open(&dir, client, now())?;
+        account.check()?;
         plan_errors?;
         let time = now();
         let subscription = guard::subscription(client, options.attestation.as_ref(), time)?;
-        let billing = billing_sample(
+        let billing = billing::sample(
             client,
             options.billing.as_ref(),
             subscription.requires_billing(),
             time,
         )?;
+        if let Some(sample) = &billing {
+            account.record(sample, time)?;
+        }
         check_charges(billing.as_ref())?;
         for ad in &plan.availability_domains {
             let mut details = plan.details.clone();
             details.availability_domain.clone_from(ad);
             let usage = guard::preflight(client, &details, &options.os_version, options.count)?;
+            state::check_reservations(&dir, client, usage)?;
             verify_attestation_time(&options)?;
             log(&format!(
                 "dry_run=passed ad={} subscription={} {}. Billing: {}",
@@ -114,19 +125,46 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<(
     }
     #[cfg(unix)]
     install_signals()?;
-    let dir = state::directory(file)?;
     let _lock = state::lock(&dir, "hunt.lock")?;
-    let path = dir.join("hunt.json");
+    let path = state::operation(&dir, id, matches!(mode, Mode::Run | Mode::Prepare))?;
+    if mode != Mode::ResolveRejected {
+        state::check_other_operations(&dir, &path, client.tenancy())?;
+    }
     let binding = binding(client, plan, &options)?;
     let current = state::read::<State>(&path)?;
-    if mode == Mode::Resume {
+    if matches!(mode, Mode::Resume | Mode::ResolveRejected) {
         plan_errors?;
-        let mut journal = current.context("no hunt journal to resume")?;
+        let mut journal = current.context("hunt journal does not exist")?;
         verify_binding(&journal, &binding)?;
-        return resume(client, plan, &options, &path, &mut journal);
+        if mode == Mode::ResolveRejected {
+            ensure!(
+                journal.pending.is_some() && journal.ready == journal.instances.len(),
+                "no unresolved LaunchInstance to review"
+            );
+            ensure!(
+                now() >= journal.next,
+                "wait for the persisted OCI retry hold"
+            );
+            let (details, _) = launch_details(plan, &options, &journal)?;
+            ensure!(
+                lookup(client, &details, journal.pending.as_ref())?.is_none(),
+                "a matching OCI instance exists; use resume to reconcile the launch"
+            );
+            journal.reviewed_rejection = journal.pending.take();
+            journal.reservation = None;
+            journal.notice(
+                "info",
+                "Operator confirmed OCI rejected launch",
+                "The saved request is recorded as rejected. A new hunt can use a new operation ID."
+                    .into(),
+            );
+            return finish(&path, &mut journal, "rejected_reviewed");
+        }
+        return resume(client, plan, &options, &dir, &path, &mut journal);
     }
     let mut journal = current.unwrap_or_else(|| {
         let mut s = State::new(binding.clone(), now());
+        s.tenancy = Some(client.tenancy().into());
         log(&format!("state=started region={}", client.region()));
         s.notice(
             "info",
@@ -149,8 +187,12 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<(
         );
         return Ok(());
     }
+    journal.tenancy = Some(client.tenancy().into());
     state::write(&path, &journal)?;
-    let result = plan_errors.and_then(|()| hunt(client, plan, &options, &path, &mut journal));
+    if mode == Mode::Prepare {
+        return plan_errors;
+    }
+    let result = plan_errors.and_then(|()| hunt(client, plan, &options, &dir, &path, &mut journal));
     if let Err(error) = &result {
         if journal.ended.is_some() {
             return result;
@@ -180,7 +222,10 @@ pub fn run(client: &Client, plan: &Plan, file: &EnvFile, mode: Mode) -> Result<(
 
 fn verify_binding(journal: &State, binding: &str) -> Result<()> {
     ensure!(
-        journal.version == 1 && journal.binding == binding,
+        journal.version == 1
+            && !journal.is_resize()
+            && !journal.archived
+            && journal.binding == binding,
         "configuration differs from the existing hunt; preserve state and reconcile OCI before starting a new run"
     );
     Ok(())
@@ -190,14 +235,17 @@ fn resume(
     client: &Client,
     plan: &Plan,
     options: &Options,
+    base: &Path,
     path: &Path,
     s: &mut State,
 ) -> Result<()> {
     ensure!(
-        s.ended.as_deref() == Some("cost_risk"),
-        "resume requires a cost_risk journal"
+        s.ended.as_deref() == Some("cost_risk") || s.unresolved(),
+        "resume requires a cost_risk journal or an unresolved submission"
     );
     let time = now();
+    let mut account = Account::open(base, client, time)?;
+    account.check()?;
     ensure!(
         time >= s.started && time >= s.next,
         "wait for the persisted retry hold and verify the system clock"
@@ -209,7 +257,10 @@ fn resume(
     // Recovery with a configured monitor requires a usable fresh sample even on Free Tier.
     let monitor = options.billing.as_ref();
     verify_billing_policy(s, monitor)?;
-    let billing = billing_sample(client, monitor, required || monitor.is_some(), time)?;
+    let billing = billing::sample(client, monitor, required || monitor.is_some(), time)?;
+    if let Some(sample) = &billing {
+        account.record(sample, time)?;
+    }
     check_charges(billing.as_ref())?;
 
     let (details, _) = launch_details(plan, options, s)?;
@@ -224,13 +275,12 @@ fn resume(
     let remaining = options
         .count
         .saturating_sub(s.instances.len() as u64 + u64::from(found));
-    let usage = guard::preflight(client, &details, &options.os_version, remaining)?;
-    if remaining > 0 && s.ready == s.instances.len() && !found {
-        ensure!(
-            can_replay(s.pending.as_ref(), now()),
-            "OCI retry token is near expiry; reconcile the pending launch manually"
-        );
-    }
+    let usage = guard::preflight(
+        client,
+        &details,
+        &options.os_version,
+        if s.unresolved() { 0 } else { remaining },
+    )?;
 
     verify_attestation_time(options)?;
     let verified_at = now();
@@ -275,7 +325,14 @@ fn deadline(s: &State, options: &Options) -> u64 {
         .saturating_add(options.runtime)
 }
 
-fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut State) -> Result<()> {
+fn hunt(
+    client: &Client,
+    plan: &Plan,
+    options: &Options,
+    base: &Path,
+    path: &Path,
+    s: &mut State,
+) -> Result<()> {
     let deadline = deadline(s, options);
     loop {
         let time = now();
@@ -295,8 +352,7 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
         if s.ready as u64 >= options.count {
             return finish(path, s, "completed");
         }
-        if time >= deadline
-            || (s.ready == s.instances.len() && s.attempts >= plan.max_attempts.unwrap_or(2016))
+        if time >= deadline || (!s.unresolved() && s.attempts >= plan.max_attempts.unwrap_or(2016))
         {
             let reason = if time >= deadline {
                 "runtime_limit"
@@ -320,7 +376,16 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
         }
 
         let interval = plan.interval.as_secs();
+        let mut account = match Account::open(base, client, time) {
+            Ok(account) => account,
+            Err(error) if error.is::<state::Busy>() => {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let verified = (|| {
+            account.check()?;
             let subscription = match guard::subscription(client, options.attestation.as_ref(), time)
             {
                 Ok(subscription) => subscription,
@@ -341,7 +406,10 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             {
                 s.billing_sample = None;
                 s.last_billing = 0;
-                let billing = billing_sample(client, monitor, required, time)?;
+                let billing = billing::sample(client, monitor, required, time)?;
+                if let Some(sample) = &billing {
+                    account.record(sample, time)?;
+                }
                 record_billing(s, monitor, billing, time);
                 check_charges(s.billing_sample.as_ref())?;
             }
@@ -417,8 +485,8 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             continue;
         }
         ensure!(
-            can_replay(s.pending.as_ref(), now()),
-            "OCI retry token is near expiry or the clock moved backwards; reconcile the pending launch manually"
+            s.pending.is_none(),
+            "an earlier LaunchInstance has no confirmed result; reconcile its persisted request in OCI before proceeding"
         );
         let verified = guard::preflight(
             client,
@@ -426,7 +494,14 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             &options.os_version,
             options.count - s.ready as u64,
         )
-        .map(|usage| s.allowance = Some(usage.describe()));
+        .and_then(|usage| {
+            state::release_reservations(base, client, usage)?;
+            s.allowance = Some(usage.describe());
+            let single = crate::guard::launch_resources(&details, 1.0);
+            Ok(usage.plus(single))
+        });
+        let mut reservation = None;
+        let verified = verified.map(|value| reservation = Some(value));
         if !check_guard(s, path, verified, interval)? {
             continue;
         }
@@ -438,22 +513,23 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             continue;
         }
         verify_attestation_time(options)?;
-        ensure!(
-            can_replay(s.pending.as_ref(), submitted),
-            "OCI retry token is near expiry; reconcile the pending launch manually"
-        );
-        let uncertain = s.pending.is_some();
-        let pending = s.pending.get_or_insert_with(|| Pending {
-            token: catcher::random_token(),
+        let token = catcher::random_token();
+        s.pending = Some(Pending {
+            token: token.clone(),
             started: submitted,
             ad,
+            request_id: None,
         });
-        let token = pending.token.clone();
+        s.reservation = reservation;
         s.attempts += 1;
         // A crash before reading the response still leaves a minimum hold.
         s.next = submitted.saturating_add(plan.interval.as_secs().max(900));
         state::write(path, s)?;
         if STOP.load(Ordering::Relaxed) || now() >= deadline {
+            s.pending = None;
+            s.reservation = None;
+            s.attempts -= 1;
+            state::write(path, s)?;
             continue;
         }
         verify_attestation_time(options)?;
@@ -481,13 +557,13 @@ fn hunt(client: &Client, plan: &Plan, options: &Options, path: &Path, s: &mut St
             }
             Err(error) => {
                 let reason = catcher::classify(&error);
-                if !uncertain
-                    && matches!(
-                        reason,
-                        Some(RetryReason::OutOfCapacity | RetryReason::Throttled)
-                    )
-                {
+                if definite_rejection(&error) {
                     s.pending = None;
+                    s.reservation = None;
+                } else if let Error::Api(api) = &error
+                    && let Some(pending) = &mut s.pending
+                {
+                    pending.request_id = api.request_id.as_deref().map(identifier);
                 }
                 if reason == Some(RetryReason::OutOfCapacity) {
                     s.capacity += 1;
@@ -515,30 +591,6 @@ fn launch_details(plan: &Plan, options: &Options, s: &State) -> Result<(LaunchDe
         .context("invalid persisted AD")?
         .clone();
     Ok((details, ad))
-}
-
-fn billing_sample(
-    client: &Client,
-    monitor: Option<&Monitor>,
-    required: bool,
-    time: u64,
-) -> Result<Option<Sample>> {
-    let Some(monitor) = monitor else {
-        ensure!(
-            !required,
-            CostRisk("billing verification requires BILLING_MONITOR_ENABLED=true")
-        );
-        return Ok(None);
-    };
-    match monitor.observe(client, time) {
-        Ok(sample) => Ok(Some(sample)),
-        Err(error) if !required && !monitor.has_baseline() && !is_throttled(&error) => {
-            log(&format!("phase=billing {}", safe_error(&error)));
-            Ok(None)
-        }
-        Err(error) if is_throttled(&error) || error.is::<CostRisk>() => Err(error),
-        Err(error) => Err(error.context(CostRisk("OCI billing verification failed"))),
-    }
 }
 
 fn verify_attestation_time(options: &Options) -> Result<()> {
@@ -576,15 +628,9 @@ fn check_charges(billing: Option<&Sample>) -> Result<()> {
     billing.map_or(Ok(()), Sample::ensure_clear)
 }
 
-fn is_throttled(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<Error>()
-        .is_some_and(|err| catcher::classify(err) == Some(RetryReason::Throttled))
-}
-
 fn check_guard(s: &mut State, path: &Path, result: Result<()>, interval: u64) -> Result<bool> {
     let Err(error) = result else { return Ok(true) };
-    if is_throttled(&error) {
+    if billing::retryable(&error).is_some() {
         read_failed(s, path, error, interval)?;
         return Ok(false);
     }
@@ -619,7 +665,7 @@ fn report(s: &mut State, path: &Path, time: u64, billing_enabled: bool) -> Resul
     state::write(path, s)
 }
 
-fn read_failed(s: &mut State, path: &Path, error: anyhow::Error, interval: u64) -> Result<()> {
+pub fn read_failed(s: &mut State, path: &Path, error: anyhow::Error, interval: u64) -> Result<()> {
     let reason = error
         .downcast_ref::<Error>()
         .and_then(catcher::classify)
@@ -627,7 +673,7 @@ fn read_failed(s: &mut State, path: &Path, error: anyhow::Error, interval: u64) 
     failed(s, path, error, reason, interval)
 }
 
-fn failed(
+pub fn failed(
     s: &mut State,
     path: &Path,
     error: anyhow::Error,
@@ -682,11 +728,12 @@ fn failed(
     state::write(path, s)
 }
 
-fn can_replay(pending: Option<&Pending>, time: u64) -> bool {
-    pending.is_none_or(|p| {
-        time.checked_sub(p.started)
-            .is_some_and(|age| age < RETRY_TOKEN_WINDOW)
-    })
+pub fn definite_rejection(error: &Error) -> bool {
+    matches!(
+        catcher::classify(error),
+        Some(RetryReason::OutOfCapacity | RetryReason::Throttled)
+    ) || matches!(error, Error::Api(api) if matches!(api.status, 400 | 401 | 403 | 404 | 412)
+            || matches!(api.code.as_str(), "QuotaExceeded" | "LimitExceeded") && api.status < 500)
 }
 
 fn lookup(
@@ -727,11 +774,10 @@ fn lookup(
             && found.shape_config["ocpus"].as_f64() == Some(f64::from(details.shape_config.ocpus))
             && found.shape_config["memoryInGBs"].as_f64()
                 == Some(f64::from(details.shape_config.memory_in_gbs))
-            && marker
-                .as_ref()
-                .is_none_or(
-                    |marker| found.freeform_tags.get("oci-arm-catcher-request") == Some(marker)
-                ),
+            && marker.as_ref().is_none_or(|marker| {
+                found.availability_domain == details.availability_domain
+                    && found.freeform_tags.get("oci-arm-catcher-request") == Some(marker)
+            }),
         "an instance with the requested name already exists and could not be matched safely"
     );
     Ok(Some(found))
@@ -787,7 +833,6 @@ fn running_details(
     instance: &Observed,
     d: &LaunchDetails,
 ) -> Result<RunningResources> {
-    use oci_arm_catcher_core::client::query_value;
     let id = &instance.instance.id;
     let compartment = &d.compartment_id;
     ensure!(
@@ -798,25 +843,10 @@ fn running_details(
                 == Some(f64::from(d.shape_config.memory_in_gbs)),
         "RUNNING instance does not match the desired platform, image or shape"
     );
-    let attachments: Vec<Value> = client.list("iaas", &format!(
-        "/20160918/bootVolumeAttachments?compartmentId={compartment}&availabilityDomain={}&instanceId={id}",
-        query_value(&instance.availability_domain)
-    )).context(OciOperation("Compute.ListBootVolumeAttachments"))?;
-    let boot = attachments
-        .iter()
-        .find(|item| item["lifecycleState"] == "ATTACHED")
-        .and_then(|item| item["bootVolumeId"].as_str())
-        .filter(|id| guard::valid_ocid(id, "bootvolume"))
-        .context("RUNNING instance did not report an attached boot volume")?;
-    let volume: Value = client
-        .get("iaas", &format!("/20160918/bootVolumes/{boot}"))
-        .context(OciOperation("Blockstorage.GetBootVolume"))?;
-    let size = volume["sizeInGBs"]
-        .as_u64()
-        .context("could not verify actual boot volume size")?;
+    let (_, size) = guard::boot_volume(client, compartment, &instance.availability_domain, id)?;
     ensure!(
-        Some(size) == d.source_details.boot_volume_size_in_gbs && volume["vpusPerGB"] == 10,
-        CostRisk("RUNNING instance boot volume differs from the expected size or Balanced tier")
+        Some(size) == d.source_details.boot_volume_size_in_gbs,
+        CostRisk("RUNNING instance boot volume differs from the expected size")
     );
     let attachments: Vec<Value> = client
         .list(
@@ -900,7 +930,7 @@ fn success(
     )
 }
 
-fn finish(path: &Path, s: &mut State, terminal: &str) -> Result<()> {
+pub fn finish(path: &Path, s: &mut State, terminal: &str) -> Result<()> {
     s.ended = Some(terminal.into());
     state::write(path, s)?;
     log(&format!(
@@ -913,21 +943,4 @@ fn finish(path: &Path, s: &mut State, terminal: &str) -> Result<()> {
 
 pub fn log(message: &str) {
     println!("{} {message}", timestamp(now()));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ambiguous_launch_expires_without_fresh_token() {
-        let pending = Pending {
-            token: "kept".into(),
-            started: 5,
-            ad: 0,
-        };
-        assert!(can_replay(Some(&pending), 5 + RETRY_TOKEN_WINDOW - 1));
-        assert!(!can_replay(Some(&pending), 5 + RETRY_TOKEN_WINDOW));
-        assert!(!can_replay(Some(&pending), 4));
-    }
 }

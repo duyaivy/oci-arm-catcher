@@ -301,17 +301,29 @@ fn uncertain_restart_adopts_the_original_instance() {
 }
 
 #[test]
-fn transient_5xx_and_timeout_reconcile_then_reuse_the_token() {
-    for mode in ["server_error", "network_timeout"] {
-        let f = Fixture::new(mode);
-        let output = f.run("run");
-        assert!(output.status.success(), "{mode}: {output:?}");
-        let posts = f.posts();
-        assert_eq!(posts.len(), 2, "{mode}");
-        assert_eq!(posts[0], posts[1], "{mode}");
-        let trace = fs::read_to_string(f.dir.path().join("requests.jsonl")).unwrap();
-        assert!(trace.contains("/instances?compartmentId=ocid1.tenancy.oc1..mock\""));
-    }
+fn ambiguous_launch_is_reconciled_without_replaying_the_token() {
+    let f = Fixture::new("server_error");
+    let output = f.run("run");
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(f.posts().len(), 1);
+    let s = f.snapshot().unwrap();
+    assert!(s["pending"].is_object());
+    assert!(
+        f.requests()
+            .iter()
+            .any(|r| r["path"] == "/20160918/instances?compartmentId=ocid1.tenancy.oc1..mock")
+    );
+    let review = f
+        .command("resolve-rejected")
+        .args(["--operation-id", "legacy"])
+        .output()
+        .unwrap();
+    assert!(review.status.success(), "{review:?}");
+    assert_eq!(
+        f.snapshot().unwrap()["reviewed_rejection"]["token"],
+        s["pending"]["token"]
+    );
+    assert_eq!(f.posts().len(), 1);
 }
 
 #[test]
@@ -561,22 +573,11 @@ fn resume_preserves_legacy_journal_token_and_notification_cursor() {
         "subscriptions.json",
         &serde_json::json!([{"planType":"PAYG","upgradeState":"UPGRADED"}]),
     );
-    f.mock(
-        "billing.json",
-        &serde_json::json!([{"currency":"USD","computedAmount":0}]),
-    );
+    f.mock("billing.json", &json!([zero_row("USD")]));
 
     assert!(!f.run("run").status.success());
     assert!(f.run("dry-run").status.success());
     assert_eq!(f.snapshot().unwrap(), legacy);
-
-    let mut expired = legacy.clone();
-    expired["pending"]["started"] = (original_start - 86400).into();
-    f.mock("state/hunt.json", &expired);
-    assert!(!f.run("resume").status.success());
-    assert_eq!(f.snapshot().unwrap(), expired);
-    assert!(f.posts().is_empty());
-    f.mock("state/hunt.json", &legacy);
 
     let output = f.run("resume");
     assert!(output.status.success(), "{output:?}");
@@ -607,15 +608,9 @@ fn resume_preserves_legacy_journal_token_and_notification_cursor() {
     assert!(f.posts().is_empty());
 
     let output = f.run("run");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(f.posts()[0]["token"], "original-token");
-    assert!(
-        f.snapshot().unwrap()["notices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["title"] == "OCI hunt daily report")
-    );
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(f.snapshot().unwrap()["pending"]["token"], "original-token");
+    assert!(f.posts().is_empty());
 }
 
 fn attestation(tenancy: &str, home_region: &str, verified: i64, expires: i64) -> String {
@@ -648,6 +643,12 @@ fn cost_row(days_ago: i64, sku: &str, resource_id: &str, amount: f64) -> Value {
         "timeUsageStarted": start.format(&Rfc3339).unwrap(),
         "timeUsageEnded": (start + CalendarDuration::DAY).format(&Rfc3339).unwrap()
     })
+}
+
+fn zero_row(currency: &str) -> Value {
+    let mut row = cost_row(2, "B00000", "example-resource", 0.0);
+    row["currency"] = currency.into();
+    row
 }
 
 fn baseline(tenancy: &str, currency: &str, historical: &Value) -> String {
@@ -692,6 +693,9 @@ fn osp_404_requires_an_explicit_manual_mode_before_resuming_in_sgd() {
         "{log}"
     );
     f.append(&baseline(TENANCY, "SGD", &cost));
+    assert!(!f.run("dry-run").status.success());
+    let review = f.command("billing").arg("--review").output().unwrap();
+    assert!(review.status.success(), "{review:?}");
     let dry = f.run("dry-run");
     assert!(dry.status.success(), "{dry:?}");
     assert_eq!(f.snapshot().unwrap(), before);
@@ -799,10 +803,7 @@ fn manual_payg_still_requires_billing_and_checks_the_provisioning_guard() {
         let f = Fixture::new(mode);
         configure_manual(&f);
         f.append(settings);
-        f.mock(
-            "billing.json",
-            &json!([{"currency":"SGD","computedAmount":0}]),
-        );
+        f.mock("billing.json", &json!([zero_row("SGD")]));
         let output = f.run("run");
         assert!(!output.status.success(), "{output:?}");
         assert!(
@@ -828,10 +829,7 @@ fn billing_requires_an_explicit_currency_and_accepts_other_configured_codes() {
         log.contains("unexpected currency USD (expected EUR)"),
         "{log}"
     );
-    f.mock(
-        "billing.json",
-        &json!([{"currency":"EUR","computedAmount":0}]),
-    );
+    f.mock("billing.json", &json!([zero_row("EUR")]));
     let dry = f.run("dry-run");
     assert!(dry.status.success(), "{dry:?}");
     assert!(f.posts().is_empty());
@@ -865,17 +863,16 @@ fn baseline_cannot_mask_increases_new_buckets_duplicates_or_be_changed_after_a_s
         assert!(f.posts().is_empty());
 
         f.append(&baseline(TENANCY, "SGD", &posted[0]));
-        f.mock(
-            "billing.json",
-            &json!([{"currency":"SGD","computedAmount":0}]),
-        );
+        f.mock("billing.json", &json!([zero_row("SGD")]));
         if posted[0] == historical {
             // A duplicated approved row can never add approved balance.
             f.append("BILLING_BASELINE=\n");
         }
         let resume = f.run("resume");
         assert!(!resume.status.success(), "{resume:?}");
-        assert!(String::from_utf8_lossy(&resume.stderr).contains("differs from the existing hunt"));
+        assert!(
+            String::from_utf8_lossy(&resume.stderr).contains("unapproved cost remains blocked")
+        );
         assert_eq!(f.snapshot().unwrap(), s);
     }
 }
@@ -905,4 +902,374 @@ fn baseline_must_match_the_tenancy_currency_and_a_completed_day() {
         );
         assert!(f.posts().is_empty());
     }
+}
+
+const RESIZE_ID: &str = "ocid1.instance.oc1.us-ashburn-1.aaaaarmfree";
+
+fn resize_fixture(mode: &str) -> Fixture {
+    let f = Fixture::new(mode);
+    f.append(&format!("RESIZE_INSTANCE_ID={RESIZE_ID}\nRESIZE_TARGET_OCPUS=2\nRESIZE_TARGET_MEMORY_GB=12\nRESIZE_RETRY_INTERVAL=1\nRESIZE_MAX_RUNTIME_SECONDS=8\nBILLING_MONITOR_ENABLED=true\nSUBSCRIPTION_VERIFICATION=manual-payg\n"));
+    f.append(&attestation(TENANCY, "us-ashburn-1", -1, 7));
+    if matches!(mode, "resize_child" | "resize_foreign") {
+        f.append("COMPARTMENT_ID=ocid1.compartment.oc1..mock\n");
+    }
+    f
+}
+
+fn resize_state(f: &Fixture) -> Value {
+    serde_json::from_slice(
+        &fs::read(f.dir.path().join("state/operations/resize/operation.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn updates(f: &Fixture) -> Vec<Value> {
+    let requests = f.requests();
+    for row in &requests {
+        assert!(
+            row["method"] == "GET"
+                || row["method"] == "POST" && row["path"] == "/20200107/usage"
+                || row["method"] == "PUT"
+                    && row["path"] == format!("/20160918/instances/{RESIZE_ID}"),
+            "unexpected resource mutation {row}"
+        );
+    }
+    requests
+        .into_iter()
+        .filter(|row| row["method"] == "PUT")
+        .collect()
+}
+
+#[test]
+fn resize_uses_verified_delta_and_conditional_shape_only_request() {
+    for mode in [
+        "resize_success",
+        "resize_child",
+        "resize_regional_storage",
+        "resize_capacity",
+        "resize_lost",
+    ] {
+        let f = resize_fixture(mode);
+        let discovery = f.run("list-instances");
+        assert!(
+            discovery.status.success()
+                && String::from_utf8_lossy(&discovery.stdout).contains(RESIZE_ID)
+        );
+        let dry = f.command("resize").arg("--dry-run").output().unwrap();
+        assert!(dry.status.success(), "{mode}: {dry:?}");
+        assert!(String::from_utf8_lossy(&dry.stdout).contains("Additional: 1 OCPU / 6 GB RAM"));
+        assert!(updates(&f).is_empty());
+        let run = f.run("resize");
+        assert!(run.status.success(), "{mode}: {run:?}");
+        let s = resize_state(&f);
+        assert_eq!(s["ended"], "completed");
+        assert_eq!(s["resize"]["boot_gb"], 100);
+        assert!(s["resize"]["pending"].is_null());
+        let updates = updates(&f);
+        assert_eq!(updates.len(), if mode == "resize_capacity" { 2 } else { 1 });
+        assert_eq!(updates[0]["etag"], "\"v1\"");
+        assert_eq!(
+            updates[0]["details"],
+            json!({"shapeConfig": {"ocpus": 2.0, "memoryInGBs": 12.0}})
+        );
+        if mode == "resize_capacity" {
+            assert_ne!(updates[0]["token"], updates[1]["token"]);
+            assert_eq!(s["capacity"], 1);
+        }
+    }
+
+    let f = resize_fixture("resize_success");
+    f.append("RESIZE_TARGET_OCPUS=1\nRESIZE_TARGET_MEMORY_GB=6\n");
+    assert!(f.run("resize").status.success());
+    assert_eq!(resize_state(&f)["ended"], "completed");
+    assert!(updates(&f).is_empty());
+}
+
+#[test]
+fn regional_and_full_request_quotas_fail_closed() {
+    for mode in ["regional_zero", "missing_regional", "multi_quota"] {
+        let f = Fixture::new(mode);
+        if mode == "multi_quota" {
+            f.append("INSTANCE_COUNT=2\n");
+        }
+        let dry = f.run("dry-run");
+        assert!(!dry.status.success(), "{mode}: {dry:?}");
+        assert!(f.posts().is_empty());
+    }
+    for mode in [
+        "resize_regional_zero",
+        "resize_missing_usage",
+        "resize_inconsistent_usage",
+        "resize_no_etag",
+        "resize_foreign",
+    ] {
+        let f = resize_fixture(mode);
+        let run = f.run("resize");
+        assert!(!run.status.success(), "{mode}: {run:?}");
+        assert!(updates(&f).is_empty());
+    }
+}
+
+#[test]
+fn resize_rate_limit_is_persisted_and_a_conflict_never_retries() {
+    let f = resize_fixture("resize_throttle");
+    let output = f.run("resize");
+    assert!(output.status.success(), "{output:?}");
+    let s = resize_state(&f);
+    assert_eq!(s["throttles"], 1);
+    assert!(s["next"].as_u64().unwrap() >= s["started"].as_u64().unwrap() + 1800);
+    assert!(s["resize"]["pending"].is_null());
+    assert_eq!(updates(&f).len(), 1);
+
+    let f = resize_fixture("resize_conflict");
+    assert!(!f.run("resize").status.success());
+    assert_eq!(updates(&f).len(), 1);
+}
+
+#[test]
+fn resize_ambiguous_http_error_preserves_intent_and_blocks_other_operations() {
+    let f = resize_fixture("resize_ambiguous");
+    f.append("RESIZE_MAX_RUNTIME_SECONDS=2\n");
+    let output = f.run("resize");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!format!("{output:?}").contains("SECRET_IN_BODY"));
+    let s = resize_state(&f);
+    assert_eq!(s["ended"], "intervention");
+    assert!(s["resize"]["pending"]["token"].is_string());
+    assert!(
+        !f.command("resume")
+            .args(["--operation-id", "resize"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !f.command("run")
+            .args(["--operation-id", "other"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !f.command("resize")
+            .args(["--operation-id", "second"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(updates(&f).len(), 1);
+    let reviewed = f
+        .command("resolve-rejected")
+        .args(["--operation-id", "resize"])
+        .output()
+        .unwrap();
+    assert!(reviewed.status.success(), "{reviewed:?}");
+    assert_eq!(resize_state(&f)["ended"], "rejected_reviewed");
+    assert_eq!(updates(&f).len(), 1);
+}
+
+#[test]
+fn resize_restart_recovers_after_crash_without_replaying_and_serializes_workers() {
+    let f = resize_fixture("resize_inflight");
+    let mut child = f.command("resize").stdout(Stdio::null()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while updates(&f).is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(updates(&f).len(), 1);
+    assert!(
+        !f.command("resize")
+            .args(["--operation-id", "second"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !f.command("run")
+            .args(["--operation-id", "hunt"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    Fixture::stop_child(&mut child);
+    assert!(resize_state(&f)["resize"]["pending"].is_object());
+    let output = f.run("resize");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(updates(&f).len(), 1);
+    assert_eq!(resize_state(&f)["ended"], "completed");
+}
+
+#[test]
+fn resize_restart_before_request_never_guesses_or_submits() {
+    let f = resize_fixture("resize_success");
+    f.append("RESIZE_MAX_RUNTIME_SECONDS=2\n");
+    assert!(
+        f.command("resize")
+            .arg("--prepare")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut s = resize_state(&f);
+    s["attempts"] = 1.into();
+    s["resize"]["pending"] =
+        json!({"token":"intent-before-crash","etag":"v1","started":s["started"]});
+    f.mock("state/operations/resize/operation.json", &s);
+    let output = f.run("resize");
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        resize_state(&f)["resize"]["pending"]["token"],
+        "intent-before-crash"
+    );
+    assert!(updates(&f).is_empty());
+}
+
+#[test]
+fn completed_legacy_hunt_is_kept_and_billing_polls_and_latches_after_completion() {
+    let f = Fixture::new("payg");
+    f.append("BILLING_MONITOR_ENABLED=true\n");
+    assert!(f.run("run").status.success());
+    let legacy = f.snapshot().unwrap();
+    assert_eq!(legacy["ended"], "completed");
+    let cursor = json!({"run_id":legacy["run_id"],"offset":1,"submitted":false});
+    f.mock("state/notify.json", &cursor);
+    f.append("DISPLAY_NAME=second\n");
+    let output = f
+        .command("run")
+        .args(["--operation-id", "new-hunt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let after = f.snapshot().unwrap();
+    assert_eq!(after["run_id"], legacy["run_id"]);
+    assert_eq!(after["notices"], legacy["notices"]);
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("state/notify.json")).unwrap(),
+        cursor.to_string()
+    );
+    assert_eq!(f.posts().len(), 2);
+    f.mock(
+        "billing.json",
+        &json!([{"currency":"USD","computedAmount":0.01}]),
+    );
+    assert!(!f.run("billing").status.success());
+    assert!(!f.run("billing").status.success());
+    let billing = f
+        .dir
+        .path()
+        .join(format!("state/monitor/{TENANCY}/billing.json"));
+    let s: Value = serde_json::from_slice(&fs::read(billing).unwrap()).unwrap();
+    assert_eq!(
+        s["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["title"] == "Unapproved OCI billing detected")
+            .count(),
+        1
+    );
+    f.mock("billing.json", &json!([zero_row("USD")]));
+    assert!(!f.run("billing").status.success());
+    assert!(
+        f.command("billing")
+            .arg("--review")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(f.run("billing").status.success());
+}
+
+#[test]
+fn billing_missing_or_delayed_rows_block_payg_and_notify_once_after_the_grace_period() {
+    let f = resize_fixture("resize_success");
+    let old = cost_row(10, "B77777", "historical-resource", 0.001);
+    f.append("BILLING_CURRENCY=SGD\n");
+    f.append(&baseline(TENANCY, "SGD", &old));
+    f.mock("billing.json", &json!([old]));
+    assert!(
+        !f.command("resize")
+            .arg("--dry-run")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(updates(&f).is_empty());
+    assert!(!f.run("billing").status.success());
+    let path = format!("state/monitor/{TENANCY}/billing.json");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(f.dir.path().join(&path)).unwrap()).unwrap();
+    assert!(state["last_success"].is_null());
+    state["started"] = (state["started"].as_u64().unwrap() - 172801).into();
+    f.mock(&path, &state);
+    assert!(!f.run("billing").status.success());
+    assert!(!f.run("billing").status.success());
+    let state: Value = serde_json::from_slice(&fs::read(f.dir.path().join(path)).unwrap()).unwrap();
+    assert_eq!(
+        state["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["title"] == "OCI billing verification unavailable")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_legacy_unapproved_charge_requires_review_before_new_operations() {
+    let f = Fixture::new("payg");
+    f.append("BILLING_MONITOR_ENABLED=true\n");
+    f.mock(
+        "billing.json",
+        &json!([{"currency":"USD","computedAmount":0.01}]),
+    );
+    assert!(!f.run("run").status.success());
+    assert!(f.snapshot().unwrap()["billing_sample"]["charge"].is_object());
+    let account = format!("state/monitor/{TENANCY}/billing.json");
+    fs::remove_file(f.dir.path().join(account)).unwrap();
+    f.mock("billing.json", &json!([zero_row("USD")]));
+    assert!(
+        !f.command("run")
+            .args(["--operation-id", "other"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(f.posts().is_empty());
+    assert!(
+        f.command("billing")
+            .arg("--review")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        f.command("archive")
+            .args(["--operation-id", "legacy"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(f.snapshot().unwrap()["archived"].as_bool().unwrap());
+    assert!(
+        f.command("run")
+            .args(["--operation-id", "after-review"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(f.posts().len(), 1);
 }

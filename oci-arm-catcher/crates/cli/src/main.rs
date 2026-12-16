@@ -27,6 +27,7 @@ mod exit;
 mod guard;
 mod hunt;
 mod mcp;
+mod resize;
 mod run;
 mod settings;
 mod state;

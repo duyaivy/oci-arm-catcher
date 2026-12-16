@@ -15,6 +15,8 @@ pub struct Pending {
     pub token: String,
     pub started: u64,
     pub ad: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -27,6 +29,16 @@ pub struct Notice {
 #[derive(Deserialize, Serialize)]
 pub struct State {
     pub version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenancy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<crate::resize::Progress>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resize_operation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<crate::guard::Usage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     pub run_id: String,
     pub binding: String,
     pub started: u64,
@@ -51,6 +63,8 @@ pub struct State {
     pub consecutive_429: u32,
     pub ad: usize,
     pub pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_rejection: Option<Pending>,
     pub instances: Vec<String>,
     pub ready: usize,
     pub ended: Option<String>,
@@ -61,6 +75,11 @@ impl State {
     pub fn new(binding: String, now: u64) -> Self {
         Self {
             version: 1,
+            tenancy: None,
+            resize: None,
+            resize_operation: false,
+            reservation: None,
+            archived: false,
             run_id: oci_arm_catcher_core::catcher::random_token(),
             binding,
             started: now,
@@ -79,6 +98,7 @@ impl State {
             consecutive_429: 0,
             ad: 0,
             pending: None,
+            reviewed_rejection: None,
             instances: Vec::new(),
             ready: 0,
             ended: None,
@@ -134,6 +154,18 @@ pub fn directory(file: &EnvFile) -> Result<PathBuf> {
         .or_else(|| dirs::data_local_dir().map(|path| path.join("oci-arm-catcher")))
         .context("set STATE_DIR to a private persistent directory")?;
     ensure!(base.is_absolute(), "STATE_DIR must be an absolute path");
+    mkdir(&base)?;
+    Ok(base)
+}
+
+pub fn mkdir(path: &Path) -> Result<()> {
+    if check_directory(path)? {
+        return Ok(());
+    }
+    let parent = path.parent().context("missing state directory parent")?;
+    if !parent.is_dir() {
+        mkdir(parent)?;
+    }
     let mut options = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -142,10 +174,153 @@ pub fn directory(file: &EnvFile) -> Result<PathBuf> {
     }
     options
         .recursive(true)
-        .create(&base)
+        .create(path)
         .context("cannot create state directory")?;
-    private(&base, true)?;
-    Ok(base)
+    private(path, true)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub fn operation(base: &Path, id: &str, create: bool) -> Result<PathBuf> {
+    if id == "legacy" {
+        return Ok(base.join("hunt.json"));
+    }
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "operation ID must contain 1–64 letters, digits, underscores or hyphens"
+    );
+    let operations = base.join("operations");
+    let dir = operations.join(id);
+    if create {
+        mkdir(&operations)?;
+        mkdir(&dir)?;
+    } else {
+        check_directory(&operations)?;
+        check_directory(&dir)?;
+    }
+    Ok(dir.join("operation.json"))
+}
+
+fn check_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => {
+            result?;
+            private(path, true)?;
+            Ok(true)
+        }
+    }
+}
+
+pub fn children(path: &Path) -> Result<Vec<PathBuf>> {
+    if !check_directory(path)? {
+        return Ok(Vec::new());
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let child = entry?.path();
+        private(&child, true)?;
+        children.push(child);
+    }
+    children.sort();
+    Ok(children)
+}
+
+pub fn operations(base: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut paths = vec![("legacy".into(), base.join("hunt.json"))];
+    for dir in children(&base.join("operations"))? {
+        let id = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid operation directory")?;
+        paths.push((id.into(), dir.join("operation.json")));
+    }
+    Ok(paths)
+}
+
+impl State {
+    pub fn is_resize(&self) -> bool {
+        self.resize_operation || self.resize.is_some()
+    }
+
+    pub fn unresolved(&self) -> bool {
+        self.pending.is_some()
+            || self.ready < self.instances.len()
+            || self
+                .resize
+                .as_ref()
+                .is_some_and(|resize| resize.pending.is_some())
+    }
+}
+
+pub fn check_other_operations(base: &Path, current: &Path, tenancy: &str) -> Result<()> {
+    for (id, path) in operations(base)? {
+        if path != current
+            && let Some(s) = read::<State>(&path)?
+            && s.tenancy
+                .as_deref()
+                .is_none_or(|account| account == tenancy)
+        {
+            ensure!(s.version == 1, "unsupported operation journal version");
+            ensure!(
+                s.consecutive_429 == 0 || now() >= s.next,
+                "operation {id} has an active OCI rate-limit hold"
+            );
+            ensure!(
+                !s.unresolved(),
+                "operation {id} has an unresolved OCI request; reconcile it before another mutation"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn check_reservations(
+    base: &Path,
+    client: &oci_arm_catcher_core::Client,
+    observed: crate::guard::Usage,
+) -> Result<()> {
+    reservations(base, client, observed, false)
+}
+
+// Hold the mutation lock while verifying that OCI has accounted for earlier submissions.
+pub fn release_reservations(
+    base: &Path,
+    client: &oci_arm_catcher_core::Client,
+    observed: crate::guard::Usage,
+) -> Result<()> {
+    reservations(base, client, observed, true)
+}
+
+fn reservations(
+    base: &Path,
+    client: &oci_arm_catcher_core::Client,
+    observed: crate::guard::Usage,
+    release: bool,
+) -> Result<()> {
+    for (id, path) in operations(base)? {
+        if let Some(mut s) = read::<State>(&path)?
+            && s.tenancy.as_deref() == Some(client.tenancy())
+            && let Some(expected) = s.reservation
+            && !s.unresolved()
+        {
+            ensure!(
+                observed.includes(expected),
+                crate::guard::CostRisk("OCI usage has not reconciled a previous mutation")
+            );
+            if release {
+                s.reservation = None;
+                write(&path, &s)
+                    .with_context(|| format!("could not update reservation for {id}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn private(path: &Path, directory: bool) -> Result<()> {
@@ -172,6 +347,10 @@ pub fn private(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not acquire state lock; check for another process")]
+pub struct Busy;
+
 pub fn lock(dir: &Path, filename: &str) -> Result<File> {
     let path = dir.join(filename);
     let mut options = OpenOptions::new();
@@ -183,8 +362,11 @@ pub fn lock(dir: &Path, filename: &str) -> Result<File> {
     }
     let file = options.open(&path)?;
     private(&path, false)?;
-    file.try_lock()
-        .map_err(|_| anyhow::anyhow!("could not acquire state lock; check for another process"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(Busy.into()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     Ok(file)
 }
 

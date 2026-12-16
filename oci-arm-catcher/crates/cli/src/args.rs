@@ -7,10 +7,7 @@ use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
-/// Grab Oracle Cloud's free ARM (A1.Flex) capacity the moment it appears.
-///
-/// Retries LaunchInstance until OCI stops answering "Out of host capacity", then launches your
-/// instance and notifies you. Talks to the OCI API directly: no OCI CLI, no Python.
+/// Guarded OCI Ampere A1 provisioning, resize and posted cost monitoring.
 #[derive(Debug, Parser)]
 #[command(name = "oci-arm-catcher", version)]
 pub struct Args {
@@ -32,8 +29,33 @@ pub enum Command {
     Check,
     /// Perform a read-only provisioning preflight.
     DryRun(LaunchArgs),
-    /// Recheck OCI and unblock a cost_risk journal without launching.
+    /// Save a named hunt without starting a worker.
+    Prepare(LaunchArgs),
+    /// List A1 instances in the configured compartment (read-only).
+    ListInstances,
+    /// Resize the explicitly selected A1 instance. OCI can reboot it.
+    Resize {
+        /// Verify OCI state, posted billing and quotas without issuing an update.
+        #[arg(long, conflicts_with = "prepare")]
+        dry_run: bool,
+        /// Save the resize operation without issuing an update.
+        #[arg(long)]
+        prepare: bool,
+    },
+    /// Show persistent operation status.
+    Status,
+    /// Archive a resolved terminal operation while retaining its journal and outbox.
+    Archive,
+    /// Check posted costs, subscription and tenancy allowance.
+    Billing {
+        /// Clear an account cost hold after operator review and a fresh successful check.
+        #[arg(long)]
+        review: bool,
+    },
+    /// Recheck a blocked operation and reconcile resize results without a mutation.
     Resume(LaunchArgs),
+    /// Record a rejected request after verifying its outcome with OCI Audit or Support.
+    ResolveRejected(LaunchArgs),
     /// Discover and verify Discord Notify MCP, without sending a message.
     CheckNotify,
     /// Drain pending notifications without accessing OCI.
@@ -52,6 +74,10 @@ pub struct CommonArgs {
     /// OCI config file [default: ~/.oci/config].
     #[arg(long, global = true, env = "OCI_CONFIG_FILE", value_name = "FILE")]
     pub oci_config: Option<PathBuf>,
+
+    /// Operation ID for a named journal [default: legacy hunt, resize for resize].
+    #[arg(long, global = true)]
+    pub operation_id: Option<String>,
 
     /// Profile in the OCI config file.
     #[arg(
@@ -124,11 +150,11 @@ pub struct LaunchArgs {
     #[arg(long, env = "SSH_KEY_FILE", value_name = "FILE")]
     pub ssh_key_file: Option<String>,
 
-    /// OCPUs (Always Free: 2 in total).
+    /// OCPUs (catcher tenancy ceiling: 2).
     #[arg(long, env = "OCPUS")]
     pub ocpus: Option<f32>,
 
-    /// Memory in GB (Always Free: 12 in total).
+    /// Memory in GB (catcher tenancy ceiling: 12 GB).
     #[arg(long, env = "MEMORY_GB")]
     pub memory_gb: Option<f32>,
 

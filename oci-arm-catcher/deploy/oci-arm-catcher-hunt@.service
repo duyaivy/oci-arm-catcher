@@ -1,0 +1,25 @@
+[Unit]
+Description=Guarded OCI A1 hunt (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=oci-arm-catcher
+Group=oci-arm-catcher
+Type=exec
+ExecStart=/usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env --oci-config /etc/oci-arm-catcher/oci.config run --operation-id %i
+StateDirectory=oci-arm-catcher
+StateDirectoryMode=0700
+UMask=0077
+Restart=no
+TimeoutStopSec=35s
+LogNamespace=oci-arm-catcher
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UnsetEnvironment=OCI_ARM_CATCHER_ENDPOINT
+
+[Install]
+WantedBy=multi-user.target

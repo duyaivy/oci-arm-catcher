@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::hunt::log;
 use crate::settings::{EnvFile, pick};
-use crate::state::{self, State};
+use crate::state::{self, Notice};
 
 const ENDPOINT: &str = "https://github-discord-notify-bot.onrender.com/mcp";
 const VERSION: &str = "2025-11-25";
@@ -410,6 +410,12 @@ struct Delivery {
     notification_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Outbox {
+    run_id: String,
+    notices: Vec<Notice>,
+}
+
 pub fn flush(file: &EnvFile, env_path: Option<&Path>) -> Result<()> {
     let override_enabled = std::env::var("NOTIFICATION_ENABLED")
         .ok()
@@ -421,17 +427,31 @@ pub fn flush(file: &EnvFile, env_path: Option<&Path>) -> Result<()> {
     }
     let dir = state::directory(file)?;
     let _lock = state::lock(&dir, "notify.lock")?;
-    let Some(journal) = state::read::<State>(&dir.join("hunt.json"))? else {
+    let mut sources = state::operations(&dir)?;
+    for account in state::children(&dir.join("monitor"))? {
+        sources.push(("billing".into(), account.join("billing.json")));
+    }
+    let mut error = None;
+    for (_, source) in sources {
+        if let Err(failure) = flush_one(file, env_path, &source) {
+            error.get_or_insert(failure);
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+fn flush_one(file: &EnvFile, env_path: Option<&Path>, source: &Path) -> Result<()> {
+    let Some(journal) = state::read::<Outbox>(source)? else {
         return Ok(());
     };
-    let path = dir.join("notify.json");
+    let path = source.with_file_name("notify.json");
     let mut delivery = state::read::<Delivery>(&path)?.unwrap_or_else(|| Delivery {
         run_id: journal.run_id.clone(),
         ..Delivery::default()
     });
     ensure!(
         delivery.run_id == journal.run_id && delivery.offset <= journal.notices.len(),
-        "notification cursor does not match the hunt; preserve journal and cursor"
+        "notification cursor does not match its operation; preserve journal and cursor"
     );
     if delivery.offset == journal.notices.len() {
         return Ok(());

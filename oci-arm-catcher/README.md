@@ -7,10 +7,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/deeplabua/oci-arm-catcher?style=flat&logo=github&label=Star)](https://github.com/deeplabua/oci-arm-catcher/stargazers)
 
-**Grab Oracle Cloud's free ARM capacity the moment it appears.** A single,
-dependency-free binary that retries `LaunchInstance` for the Always Free
-`VM.Standard.A1.Flex` shape until Oracle finally has capacity — then launches
-your instance and pings you.
+A single binary for Oracle Cloud `VM.Standard.A1.Flex` capacity hunts and
+in-place resizing. It checks OCI usage, quotas and subscription eligibility
+before changing resources and can continue to check posted costs after a
+worker exits.
 
 Part of [DeepLab](https://deeplab.tools/products/oci-arm-catcher/) — small, sharp tools that run
 locally. Caught your instance? [oci-free-keeper](https://github.com/deeplabua/oci-free-keeper)
@@ -48,9 +48,9 @@ The default request is one `VM.Standard.A1.Flex` instance without a public IPv4 
 
 Catcher defaults to OSP verification of one `FREE_TIER/PROMO` or `PAYG/UPGRADED` subscription. For a least-privilege OCI user whose OSP access is unavailable, an administrator can explicitly select `manual-payg` after checking the plan in the Console. The attestation is bound to the signing profile's tenancy and the home region verified live by OCI, and has a required validity period. An OSP HTTP 404 stops automatic verification. [OSP subscription model](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/models/oci.osp_gateway.models.SubscriptionSummary.html) · [Manual PAYG setup](deploy/ENV_SETUP.md#2-xác-minh-payg-và-cấu-hình-billing)
 
-Catcher checks root-compartment usage across home-region availability domains and enforces ceilings of 2 A1 OCPUs, 12 GB RAM and 100 GB of combined boot and block storage. Oracle lists 1,500 OCPU-hours and 9,000 GB-hours of A1 memory per month and 200 GB of eligible storage. To use 2 OCPUs and 12 GB RAM in a future hunt, set `OCPUS=2` and `MEMORY_GB=12` in its env file. Plan changes require reconciling an existing journal first. [Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+Catcher enforces home-region tenancy ceilings of 2 A1 OCPUs, 12 GB RAM and 100 GB combined boot and block storage. It checks both AD and regional A1 quotas for the tenancy and destination compartment. Resize accounts for added OCPUs and RAM, with zero additional storage. Oracle lists separate Always Free allowances of 1,500 OCPU-hours, 9,000 GB-hours of A1 memory per month and 200 GB of eligible storage. PAYG can still incur charges. [Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 
-PAYG requires `BILLING_MONITOR_ENABLED=true`, an explicit `BILLING_CURRENCY` such as `SGD`, and usable actual cost data before each submission. An optional `BILLING_BASELINE` approves exact historical rows by UTC day, SKU, resource and amount. The journal binds the currency and approved rows after its first usable sample. Any unapproved positive cost stops the hunt, records `cost_risk` and queues a Discord alert. Existing instances and volumes stay under OCI lifecycle management. Cost Analysis can lag up to 48 hours, and OCI Budget alerts continue independently after the hunt ends. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm) · [OCI Budgets](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
+PAYG requires `BILLING_MONITOR_ENABLED=true`, an explicit `BILLING_CURRENCY` and fresh, usable posted data before every submission. An optional `BILLING_BASELINE` approves exact historical rows in the signing tenancy by UTC day, SKU, resource and decimal amount. The monitor looks back 62 completed UTC days and requires recent observations. Posted data can lag 48 hours. A confirmed unapproved charge blocks future mutations until an operator reviews it and a fresh check passes. Enable the billing timer to keep checking after workers exit. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm) · [OCI Budgets](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
 
 ### macOS ARM64
 
@@ -70,9 +70,25 @@ cargo build --release --locked
 
 Follow the runbook to install the binary, credentials and systemd units, then enable the provisioner and the separate notification timer. The default hunt runs for up to seven days or 2,016 attempts, with 300 seconds between capacity retries. [Ubuntu systemd runbook](deploy/README.md)
 
-For an existing Ubuntu 24.04 VPS, follow the update procedure for a single-job build and use `resume` to recheck a `cost_risk` journal after the PAYG upgrade. Recovery retains the existing journal, pending request and Discord delivery cursor. [Update and recovery](deploy/README.md#6-cập-nhật-rollback-và-phục-hồi)
+Upgrade an existing VPS in place using the [VPS2 upgrade and rollback procedure](deploy/README.md#6-vps2-upgrade-and-rollback). Named operations retain independent journals. The legacy hunt and its Discord cursor stay at their original paths and remain visible through `status` and the notification worker.
 
-HTTP 429 uses a 15/30/60/120 minute exponential hold with positive jitter, extended by `Retry-After` when applicable. The fifth consecutive 429 stops provisioning. After a timeout or ambiguous server reply, the journal keeps the same request and token, reconciles OCI instances first, and stops near token expiry. The terminal journal prevents automatic reallocation after reboot. Read the [source review](AUDIT.md) for findings and verification limits.
+### Hunt, resize and check costs
+
+Use the same `--env-file` and `--oci-config` on every invocation. The following examples assume those common arguments are already part of the command or shell alias.
+
+```bash
+oci-arm-catcher dry-run --operation-id first-hunt
+oci-arm-catcher prepare --operation-id first-hunt
+oci-arm-catcher run --operation-id first-hunt
+oci-arm-catcher list-instances
+oci-arm-catcher resize --dry-run --operation-id a1-upgrade
+oci-arm-catcher status
+oci-arm-catcher billing
+```
+
+Set `RESIZE_INSTANCE_ID`, `RESIZE_TARGET_OCPUS` and `RESIZE_TARGET_MEMORY_GB` before resize preflight. A live resize uses the same command without `--dry-run`. OCI reboots a running instance for a shape change. The worker verifies the original boot volume, target CPU and RAM, and `RUNNING` state. [OCI instance update](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/instance/update.html)
+
+Create a new hunt with a new operation ID and display name. Use `--profile` for a named OCI signing profile and `--env-file` for that profile's compartment, attestation, currency and approvals. On one host, keep the same private state directory for workers acting on the same tenancy. Before running an ambiguous operation again, use `resume --operation-id NAME` to recheck OCI. HTTP 429 uses a persisted 15/30/60/120 minute hold, extended by `Retry-After`. An unconfirmed update stays pending for operator review. [Operation recovery and systemd commands](deploy/README.md#7-manage-operations-and-recover)
 
 ## Keeping your instance
 
@@ -121,7 +137,7 @@ shared by all boot and block volumes. All in your home region.
 
 ## Logs and troubleshooting
 
-Use the systemd journal in the `oci-arm-catcher` namespace. Logs report OCI request IDs, status and code without the remote error body. The [runbook](deploy/README.md) covers credential checks, outbox delivery and recovery when a pending launch requires operator intervention.
+Use the systemd journal in the `oci-arm-catcher` namespace. Logs report OCI request IDs, status, code and a recognized capacity message. The [runbook](deploy/README.md) covers credential checks, outbox delivery and recovery when a pending launch requires operator intervention.
 
 ## Development & tests
 

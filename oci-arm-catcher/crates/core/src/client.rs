@@ -20,6 +20,13 @@ pub struct Client {
     tenancy: String,
 }
 
+#[derive(Default)]
+struct ResponseHeaders {
+    page: Option<String>,
+    request_id: Option<String>,
+    etag: Option<String>,
+}
+
 /// Connect using a profile and allow only a numeric loopback address for mock endpoints.
 pub fn connect(profile: &Profile) -> Result<Client> {
     let endpoint = std::env::var(ENDPOINT_OVERRIDE_VAR).ok();
@@ -72,7 +79,30 @@ impl Client {
     /// Signed GET for a JSON document.
     pub fn get<T: DeserializeOwned>(&self, service: &str, path: &str) -> Result<T> {
         self.request(service, path, None, &[])
-            .map(|(value, _, _)| value)
+            .map(|(value, _)| value)
+    }
+
+    /// Signed GET with the resource version for a conditional update.
+    pub fn get_with_etag<T: DeserializeOwned>(
+        &self,
+        service: &str,
+        path: &str,
+    ) -> Result<(T, Option<String>)> {
+        self.request(service, path, None, &[])
+            .map(|(value, headers)| (value, headers.etag))
+    }
+
+    /// Signed conditional PUT, issued once with the caller's persisted idempotency token.
+    pub fn put<B: Serialize, T: DeserializeOwned>(
+        &self,
+        service: &str,
+        path: &str,
+        body: &B,
+        headers: &[(&str, &str)],
+    ) -> Result<(T, Option<String>)> {
+        let bytes = serde_json::to_vec(body).map_err(|_| invalid_response())?;
+        self.request(service, path, Some(("put", &bytes)), headers)
+            .map(|(value, headers)| (value, headers.request_id))
     }
 
     /// Signed POST with a JSON body.
@@ -96,8 +126,8 @@ impl Client {
         headers: &[(&str, &str)],
     ) -> Result<(T, Option<String>)> {
         let bytes = serde_json::to_vec(body).map_err(|_| invalid_response())?;
-        self.request(service, path, Some(&bytes), headers)
-            .map(|(value, _, id)| (value, id))
+        self.request(service, path, Some(("post", &bytes)), headers)
+            .map(|(value, headers)| (value, headers.request_id))
     }
 
     /// Signed POST for a paginated read-only operation such as RequestSummarizedUsages.
@@ -108,8 +138,8 @@ impl Client {
         body: &B,
     ) -> Result<(T, Option<String>)> {
         let bytes = serde_json::to_vec(body).map_err(|_| invalid_response())?;
-        self.request(service, path, Some(&bytes), &[])
-            .map(|(value, page, _)| (value, page))
+        self.request(service, path, Some(("post", &bytes)), &[])
+            .map(|(value, headers)| (value, headers.page))
     }
 
     /// Signed list, requiring an array or an explicit `items` array and following pagination.
@@ -124,11 +154,13 @@ impl Client {
         let mut page = path.to_owned();
         let mut seen = std::collections::HashSet::new();
         loop {
-            let (body, next, _) = self.request::<Page<T>>(service, &page, None, &[])?;
+            let (body, headers) = self.request::<Page<T>>(service, &page, None, &[])?;
             all.extend(match body {
                 Page::Array(items) | Page::Object { items } => items,
             });
-            let Some(next) = next else { return Ok(all) };
+            let Some(next) = headers.page else {
+                return Ok(all);
+            };
             if !seen.insert(next.clone()) || seen.len() > 100 {
                 return Err(invalid_response());
             }
@@ -141,9 +173,9 @@ impl Client {
         &self,
         service: &str,
         path: &str,
-        body: Option<&[u8]>,
+        payload: Option<(&str, &[u8])>,
         extra: &[(&str, &str)],
-    ) -> Result<(T, Option<String>, Option<String>)> {
+    ) -> Result<(T, ResponseHeaders)> {
         let host = self.endpoint.as_ref().map_or_else(
             || match service {
                 "limits" | "usageapi" => format!("{service}.{}.oci.oraclecloud.com", self.region),
@@ -159,8 +191,9 @@ impl Client {
         };
         let url = format!("{scheme}://{host}{path}");
         let date = httpdate::fmt_http_date(SystemTime::now());
+        let (method, body) = payload.map_or(("get", None), |(method, body)| (method, Some(body)));
         let headers = self.signer.sign(&Request {
-            method: if body.is_some() { "post" } else { "get" },
+            method,
             host: &host,
             path_and_query: path,
             date: &date,
@@ -173,8 +206,13 @@ impl Client {
             .chain(extra.iter().copied())
             .chain([("date", date.as_str()), ("host", host.as_str())]);
         let mut response = if let Some(body) = body {
+            let request = if method == "put" {
+                self.agent.put(&url)
+            } else {
+                self.agent.post(&url)
+            };
             headers
-                .fold(self.agent.post(&url), |req, (k, v)| req.header(k, v))
+                .fold(request, |req, (k, v)| req.header(k, v))
                 .send(body)
         } else {
             headers
@@ -193,6 +231,7 @@ impl Client {
         };
         let request_id = header("opc-request-id");
         let page = header("opc-next-page");
+        let etag = header("etag");
         let retry_after =
             header("retry-after").and_then(|value| retry_after(&value, SystemTime::now()));
         #[derive(serde::Deserialize)]
@@ -220,7 +259,14 @@ impl Client {
         }
         let body = serde_json::from_slice(&bytes.map_err(|_| invalid_response())?)
             .map_err(|_| invalid_response())?;
-        Ok((body, page, request_id))
+        Ok((
+            body,
+            ResponseHeaders {
+                page,
+                request_id,
+                etag,
+            },
+        ))
     }
 }
 

@@ -43,10 +43,10 @@ oci usage-api usage-summary request-summarized-usages \
   --group-by '["skuPartNumber","currency","resourceId"]'
 ```
 
-Sau khi xác minh, thêm một dòng JSON có tenancy, currency và danh sách từng khoản lịch sử. Ví dụ dưới đây dùng số tiền báo cáo. Thay ngày UTC, SKU và resource ID bằng dữ liệu thực tế. Chỉ dùng `null` khi OCI để trống resource ID. Nếu số tiền tổng hợp thành nhiều dòng, ghi từng dòng với số tiền gốc của nó.
+Sau khi xác minh, thêm một dòng JSON có tenancy, currency và danh sách từng khoản lịch sử. Ví dụ dưới đây dùng số tiền minh họa. Thay ngày UTC, SKU và resource ID bằng dữ liệu thực tế. Chỉ dùng `null` khi OCI để trống resource ID. Nếu số tiền tổng hợp thành nhiều dòng, ghi từng dòng với số tiền gốc của nó.
 
 ```dotenv
-BILLING_BASELINE={"tenancy":"ocid1.tenancy.oc1..REPLACE","currency":"SGD","rows":[{"date":"YYYY-MM-DD","sku":"SKU_FROM_OCI","resource_id":null,"amount":0.006552701097}]}
+BILLING_BASELINE={"tenancy":"ocid1.tenancy.oc1..REPLACE","currency":"SGD","rows":[{"date":"YYYY-MM-DD","sku":"SKU_FROM_OCI","resource_id":null,"amount":0.012345678901}]}
 ```
 
 Baseline chỉ chấp nhận ngày UTC đã kết thúc và khớp chính xác từng dòng dương. Thay đổi số tiền, một dòng trùng lặp hoặc một khoản dương ở ngày, SKU hay tài nguyên khác đều làm hunt dừng. Tín dụng và khoản âm không bù cho dòng dương mới. Journal khóa currency và baseline sau mẫu billing dùng được đầu tiên, kể cả khi mẫu đó làm hunt dừng. Có thể thêm baseline xác nhận khi phục hồi một journal từ phiên bản cũ chưa có khóa này. Khi journal đã khóa, giữ cấu hình đã xác nhận và đối chiếu OCI trước khi quyết định tạo hunt mới.
@@ -120,7 +120,7 @@ sudo -u oci-arm-catcher /usr/local/bin/oci-arm-catcher \
 
 Dry-run chỉ đọc OCI để kiểm tra profile, home region, subscription, image, subnet, hạn mức và billing nếu bật. Dùng cùng profile mà systemd sẽ dùng để kiểm tra dữ liệu chi phí theo mã tiền đã cấu hình. Monitor là tùy chọn trên Free Tier.
 
-Nếu gặp dữ liệu chi phí trống, lỗi quyền đọc hoặc tiền tệ khác cấu hình, PAYG dừng cho tới khi xác minh được dữ liệu. Chi phí dương ngoài baseline làm dừng cấp phát và đưa cảnh báo vào hàng đợi Discord. Chi phí có thể được OCI ghi nhận trễ tới 48 giờ. VPS đã cấp phát tiếp tục ở trạng thái do OCI quản lý. [Phục hồi journal sau khi nâng cấp](README.md#6-cập-nhật-rollback-và-phục-hồi) · [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
+Nếu gặp dữ liệu chi phí trống, lỗi quyền đọc hoặc tiền tệ khác cấu hình, PAYG dừng cho tới khi xác minh được dữ liệu. Chi phí dương ngoài baseline làm dừng cấp phát và đưa cảnh báo vào hàng đợi Discord. Chi phí có thể được OCI ghi nhận trễ tới 48 giờ. VPS đã cấp phát tiếp tục ở trạng thái do OCI quản lý. [Phục hồi journal sau khi nâng cấp](README.md#6-vps2-upgrade-and-rollback) · [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
 
 ## 6. Discord Notify MCP
 
@@ -142,3 +142,20 @@ sudo systemd-run --wait --pipe \
 ```
 
 Sau khi `check-notify` xác nhận route `custom`, đổi `NOTIFICATION_ENABLED=true` trong file đang dùng trên Ubuntu và bật timer theo runbook. Nếu route chưa có thread, cấu hình thread cho `custom` trong hệ thống Discord Notify trước. [OAuth metadata của Discord Notify](https://github-discord-notify-bot.onrender.com/.well-known/oauth-protected-resource/mcp) · [Runbook systemd](README.md)
+
+## 7. Resize và cấu hình theo tài khoản
+
+Giữ file cấu hình, signing profile, khóa và baseline đã xác minh. Dùng `list-instances` để chọn đúng OCID trong `COMPARTMENT_ID`, sau đó thêm các dòng phù hợp vào file hiện tại.
+
+```dotenv
+RESIZE_INSTANCE_ID=ocid1.instance.oc1.ap-singapore-1.replace
+RESIZE_TARGET_OCPUS=2
+RESIZE_TARGET_MEMORY_GB=12
+RESIZE_RETRY_INTERVAL=285
+RESIZE_MAX_RUNTIME_SECONDS=2592000
+RESIZE_MAX_ATTEMPTS=9095
+```
+
+`resize --dry-run` kiểm tra CPU/RAM thực tế, trạng thái `RUNNING`, boot volume hiện tại, quota AD/vùng và billing trước khi chạy. OCI có thể reboot máy khi đổi shape. Mỗi lần resize hoặc hunt mới dùng một `--operation-id` riêng. Dùng `--profile NAME` với `--env-file /path/to/NAME.env` cho tài khoản khác, với attestation và baseline riêng. Các worker thao tác trên cùng tenancy phải dùng một `STATE_DIR`. Trình gửi Discord trong thư mục này xử lý tất cả outbox, vì vậy chỉ dùng chung thư mục với những cấu hình được phép gửi đến cùng nơi. [VPS2 upgrade and rollback](README.md#6-vps2-upgrade-and-rollback)
+
+Bật `oci-arm-catcher-billing.timer` để đọc chi phí và quota kể cả sau khi worker đã kết thúc. Cost Analysis có thể trễ. Dữ liệu posted hợp lệ chỉ phản ánh các dòng OCI đã cung cấp. Dữ liệu rỗng, quá cũ, sai tiền tệ hoặc forecast chặn PAYG. Khi phát hiện chi phí chưa duyệt, xem OCI Cost Analysis và Budget. Sau khi xử lý, `billing --review` yêu cầu kiểm tra mới thành công trước khi gỡ chặn. Giới hạn cung cấp và quota không bảo đảm tài khoản PAYG miễn phí. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
