@@ -145,7 +145,7 @@ Sau khi `check-notify` xác nhận route `custom`, đổi `NOTIFICATION_ENABLED=
 
 ## 7. Resize và cấu hình theo tài khoản
 
-Giữ file cấu hình, signing profile, khóa và baseline đã xác minh. Dùng `list-instances` để chọn đúng OCID trong `COMPARTMENT_ID`, sau đó thêm các dòng phù hợp vào file hiện tại.
+Giữ file cấu hình, signing profile, khóa và baseline đã xác minh. Dùng `list-instances` để chọn đúng OCID trong `COMPARTMENT_ID`. Thêm các dòng sau vào `resize.d/NAME.env` cạnh `catcher.env` cho mỗi target. Service mặc định vẫn đọc các dòng này trực tiếp từ `catcher.env`.
 
 ```dotenv
 RESIZE_INSTANCE_ID=ocid1.instance.oc1.ap-singapore-1.replace
@@ -156,6 +156,6 @@ RESIZE_MAX_RUNTIME_SECONDS=2592000
 RESIZE_MAX_ATTEMPTS=9095
 ```
 
-`resize --dry-run` kiểm tra CPU/RAM thực tế, trạng thái `RUNNING`, boot volume hiện tại, quota AD/vùng và billing trước khi chạy. OCI có thể reboot máy khi đổi shape. Mỗi lần resize hoặc hunt mới dùng một `--operation-id` riêng. Dùng `--profile NAME` với `--env-file /path/to/NAME.env` cho tài khoản khác, với attestation và baseline riêng. Các worker thao tác trên cùng tenancy phải dùng một `STATE_DIR`. Trình gửi Discord trong thư mục này xử lý tất cả outbox, vì vậy chỉ dùng chung thư mục với những cấu hình được phép gửi đến cùng nơi. [VPS2 upgrade and rollback](README.md#6-vps2-upgrade-and-rollback)
+`resize --resize-profile NAME --dry-run` kiểm tra CPU/RAM thực tế, trạng thái `RUNNING`, boot volume hiện tại, quota AD/vùng và billing. Sau khi duyệt dry-run, dùng `oci-arm-catcher-resize@NAME.service`. Tên profile là ID journal mặc định. OCI có thể reboot máy khi đổi shape. Dùng `--profile NAME` với `--env-file /path/to/NAME.env` cho tài khoản khác, với attestation và baseline riêng. Các worker thao tác trên cùng tenancy phải dùng một `STATE_DIR`. Trình gửi Discord trong thư mục này xử lý tất cả outbox, vì vậy chỉ dùng chung thư mục với những cấu hình được phép gửi đến cùng nơi. [VPS2 upgrade and rollback](README.md#6-vps2-upgrade-and-rollback)
 
 Bật `oci-arm-catcher-billing.timer` để đọc chi phí và quota kể cả sau khi worker đã kết thúc. Cost Analysis có thể trễ. Dữ liệu posted hợp lệ chỉ phản ánh các dòng OCI đã cung cấp. Dữ liệu rỗng, quá cũ, sai tiền tệ hoặc forecast chặn PAYG. Khi phát hiện chi phí chưa duyệt, xem OCI Cost Analysis và Budget. Sau khi xử lý, `billing --review` yêu cầu kiểm tra mới thành công trước khi gỡ chặn. Giới hạn cung cấp và quota không bảo đảm tài khoản PAYG miễn phí. [OCI Cost Analysis](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)

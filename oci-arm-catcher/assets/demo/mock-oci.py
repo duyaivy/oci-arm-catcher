@@ -203,6 +203,12 @@ class Handler(BaseHTTPRequestHandler):
             if MODE == "payg_billing_paginated" and not parsed.query:
                 self.reply(200, {"items": [billing_row(0)]}, {"opc-next-page": "+next/page="})
                 return
+            if MODE == "resize_billing_incomplete":
+                if not parsed.query:
+                    self.reply(200, {"items": [billing_row(0)]}, {"opc-next-page": "next"})
+                else:
+                    self.reply(200, {})
+                return
             amount = 0 if MODE.startswith("payg") or RESIZE else 1.25
             if (MODE == "payg_billing_paginated" and parsed.query == "page=%2Bnext%2Fpage%3D") or (
                 MODE == "payg_billing_after_launch" and instance

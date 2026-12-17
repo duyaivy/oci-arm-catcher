@@ -53,7 +53,13 @@ pub enum Command {
         review: bool,
     },
     /// Recheck a blocked operation and reconcile resize results without a mutation.
-    Resume(LaunchArgs),
+    Resume {
+        #[command(flatten)]
+        launch: LaunchArgs,
+        /// Accept a changed resize billing policy after fresh verification.
+        #[arg(long)]
+        review_billing_policy: bool,
+    },
     /// Record a rejected request after verifying its outcome with OCI Audit or Support.
     ResolveRejected(LaunchArgs),
     /// Discover and verify Discord Notify MCP, without sending a message.
@@ -78,6 +84,10 @@ pub struct CommonArgs {
     /// Operation ID for a named journal [default: legacy hunt, resize for resize].
     #[arg(long, global = true)]
     pub operation_id: Option<String>,
+
+    /// Named resize settings in resize.d/NAME.env beside the shared env file.
+    #[arg(long, global = true)]
+    pub resize_profile: Option<String>,
 
     /// Profile in the OCI config file.
     #[arg(

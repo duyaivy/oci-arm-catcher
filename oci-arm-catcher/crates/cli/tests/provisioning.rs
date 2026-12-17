@@ -652,11 +652,21 @@ fn zero_row(currency: &str) -> Value {
 }
 
 fn baseline(tenancy: &str, currency: &str, historical: &Value) -> String {
-    let date = &historical["timeUsageStarted"].as_str().unwrap()[..10];
-    let baseline = json!({"tenancy":tenancy,"currency":currency,"rows":[{
-        "date":date,"sku":historical["skuPartNumber"],"resource_id":historical["resourceId"],
-        "amount":historical["computedAmount"]
-    }]});
+    baseline_rows(tenancy, currency, std::slice::from_ref(historical))
+}
+
+fn baseline_rows(tenancy: &str, currency: &str, historical: &[Value]) -> String {
+    let rows: Vec<Value> = historical
+        .iter()
+        .map(|row| {
+            json!({
+                "date": &row["timeUsageStarted"].as_str().unwrap()[..10],
+                "sku": row["skuPartNumber"], "resource_id": row["resourceId"],
+                "amount": row["computedAmount"]
+            })
+        })
+        .collect();
+    let baseline = json!({"tenancy":tenancy,"currency":currency,"rows":rows});
     format!("BILLING_BASELINE={baseline}\n")
 }
 
@@ -923,12 +933,19 @@ fn resize_state(f: &Fixture) -> Value {
     .unwrap()
 }
 
+fn resize_profile(f: &Fixture, name: &str, settings: &str) {
+    let dir = f.dir.path().join("resize.d");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{name}.env")), settings).unwrap();
+}
+
 fn updates(f: &Fixture) -> Vec<Value> {
     let requests = f.requests();
     for row in &requests {
         assert!(
             row["method"] == "GET"
-                || row["method"] == "POST" && row["path"] == "/20200107/usage"
+                || row["method"] == "POST"
+                    && row["path"].as_str().unwrap().split('?').next() == Some("/20200107/usage")
                 || row["method"] == "PUT"
                     && row["path"] == format!("/20160918/instances/{RESIZE_ID}"),
             "unexpected resource mutation {row}"
@@ -965,6 +982,17 @@ fn resize_uses_verified_delta_and_conditional_shape_only_request() {
         assert_eq!(s["ended"], "completed");
         assert_eq!(s["resize"]["boot_gb"], 100);
         assert!(s["resize"]["pending"].is_null());
+        assert!(s["billing_policy"].is_string());
+        assert_eq!(s["resize_billing_required"], true);
+        let completed = s["notices"].as_array().unwrap().last().unwrap()["summary"]
+            .as_str()
+            .unwrap();
+        let observed = OffsetDateTime::from_unix_timestamp(s["last_billing"].as_i64().unwrap())
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        assert!(completed.contains(&format!("Last verified billing observation: {observed}")));
+        assert!(completed.contains("Post-resize charges may appear later"));
         let updates = updates(&f);
         assert_eq!(updates.len(), if mode == "resize_capacity" { 2 } else { 1 });
         assert_eq!(updates[0]["etag"], "\"v1\"");
@@ -1074,6 +1102,13 @@ fn resize_ambiguous_http_error_preserves_intent_and_blocks_other_operations() {
 #[test]
 fn resize_restart_recovers_after_crash_without_replaying_and_serializes_workers() {
     let f = resize_fixture("resize_inflight");
+    resize_profile(
+        &f,
+        "second",
+        &format!(
+            "RESIZE_INSTANCE_ID={RESIZE_ID}\nRESIZE_TARGET_OCPUS=2\nRESIZE_TARGET_MEMORY_GB=12\n"
+        ),
+    );
     let mut child = f.command("resize").stdout(Stdio::null()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(3);
     while updates(&f).is_empty() && Instant::now() < end {
@@ -1082,7 +1117,7 @@ fn resize_restart_recovers_after_crash_without_replaying_and_serializes_workers(
     assert_eq!(updates(&f).len(), 1);
     assert!(
         !f.command("resize")
-            .args(["--operation-id", "second"])
+            .args(["--resize-profile", "second"])
             .output()
             .unwrap()
             .status
@@ -1098,10 +1133,150 @@ fn resize_restart_recovers_after_crash_without_replaying_and_serializes_workers(
     );
     Fixture::stop_child(&mut child);
     assert!(resize_state(&f)["resize"]["pending"].is_object());
+    // Policy drift must preserve read-only reconciliation of a submitted update.
+    f.append("BILLING_CURRENCY=SGD\n");
     let output = f.run("resize");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(updates(&f).len(), 1);
     assert_eq!(resize_state(&f)["ended"], "completed");
+}
+
+#[test]
+fn resize_profiles_share_quota_and_account_settings_with_distinct_journals() {
+    let f = resize_fixture("resize_regional_zero");
+    for (name, size) in [
+        ("steady", "1\nRESIZE_TARGET_MEMORY_GB=6"),
+        ("larger", "2\nRESIZE_TARGET_MEMORY_GB=12"),
+    ] {
+        resize_profile(
+            &f,
+            name,
+            &format!("RESIZE_INSTANCE_ID={RESIZE_ID}\nRESIZE_TARGET_OCPUS={size}\n"),
+        );
+        let prepared = f
+            .command("resize")
+            .args(["--resize-profile", name, "--prepare"])
+            .output()
+            .unwrap();
+        assert!(prepared.status.success(), "{prepared:?}");
+        assert!(
+            f.dir
+                .path()
+                .join(format!("state/operations/{name}/operation.json"))
+                .is_file()
+        );
+    }
+    let steady = f
+        .command("resize")
+        .args(["--resize-profile", "steady", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(steady.status.success(), "{steady:?}");
+    assert!(String::from_utf8_lossy(&steady.stdout).contains("No unapproved USD cost"));
+    let larger = f
+        .command("resize")
+        .args(["--resize-profile", "larger", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!larger.status.success());
+    assert!(
+        String::from_utf8_lossy(&larger.stderr).contains("regional"),
+        "{larger:?}"
+    );
+    resize_profile(
+        &f,
+        "unsafe",
+        "STATE_DIR=/tmp/other\nBILLING_MONITOR_ENABLED=false\n",
+    );
+    for name in ["unsafe", "../catcher"] {
+        assert!(
+            !f.command("resize")
+                .args(["--resize-profile", name, "--dry-run"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    resize_profile(&f, "missing-target", "RESIZE_TARGET_OCPUS=2\n");
+    let missing = f
+        .command("resize")
+        .args(["--resize-profile", "missing-target", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("RESIZE_INSTANCE_ID is required"));
+    assert!(updates(&f).is_empty());
+}
+
+#[test]
+fn resize_policy_changes_require_review_before_a_restart_can_submit() {
+    for change in ["currency", "baseline", "monitor", "required"] {
+        let f = resize_fixture("resize_throttle");
+        let old = cost_row(6, "B77777", "historical-resource", 0.001);
+        f.append("BILLING_CURRENCY=SGD\nRESIZE_MAX_RUNTIME_SECONDS=45\n");
+        f.mock("billing.json", &json!([zero_row("SGD")]));
+        let mut worker = f.command("resize").stdout(Stdio::null()).spawn().unwrap();
+        let journal = f.dir.path().join("state/operations/resize/operation.json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if journal.is_file() && resize_state(&f)["throttles"] == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Fixture::stop_child(&mut worker);
+        let mut before = resize_state(&f);
+        assert_eq!(before["throttles"], 1);
+        assert!(before["billing_policy"].is_string());
+        // Simulate restarting after the rate-limit hold has expired.
+        before["next"] = before["started"].clone();
+        f.mock("state/operations/resize/operation.json", &before);
+        match change {
+            "currency" => {
+                f.append("BILLING_CURRENCY=EUR\n");
+                f.mock("billing.json", &json!([zero_row("EUR")]));
+            }
+            "baseline" => {
+                f.append(&baseline(TENANCY, "SGD", &old));
+                f.mock("billing.json", &json!([old, zero_row("SGD")]));
+            }
+            "monitor" => f.append("BILLING_MONITOR_ENABLED=false\n"),
+            "required" => f.append("SUBSCRIPTION_VERIFICATION=osp\n"),
+            _ => unreachable!(),
+        }
+        let blocked = f.run("resize");
+        assert!(!blocked.status.success(), "{change}: {blocked:?}");
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains("resize billing policy changed"),
+            "{change}: {blocked:?}"
+        );
+        assert_eq!(resize_state(&f)["ended"], "cost_risk");
+        let resume = f
+            .command("resume")
+            .args(["--operation-id", "resize"])
+            .output()
+            .unwrap();
+        assert!(!resume.status.success(), "{change}: {resume:?}");
+        let review = f
+            .command("resume")
+            .args(["--operation-id", "resize", "--review-billing-policy"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            review.status.success(),
+            change != "monitor",
+            "{change}: {review:?}"
+        );
+        let after = resize_state(&f);
+        assert_eq!(after["run_id"], before["run_id"]);
+        if matches!(change, "currency" | "baseline") {
+            assert_ne!(after["billing_policy"], before["billing_policy"]);
+        } else {
+            assert_eq!(after["billing_policy"], before["billing_policy"]);
+        }
+        assert_eq!(after["resize_billing_required"], change != "required");
+        assert_eq!(updates(&f).len(), 1);
+    }
 }
 
 #[test]
@@ -1190,18 +1365,19 @@ fn completed_legacy_hunt_is_kept_and_billing_polls_and_latches_after_completion(
 #[test]
 fn billing_missing_or_delayed_rows_block_payg_and_notify_once_after_the_grace_period() {
     let f = resize_fixture("resize_success");
-    let old = cost_row(10, "B77777", "historical-resource", 0.001);
+    let historical = [
+        cost_row(10, "B77777", "historical-resource", 0.001),
+        cost_row(12, "B66666", "another-historical-resource", 0.006552701097),
+    ];
     f.append("BILLING_CURRENCY=SGD\n");
-    f.append(&baseline(TENANCY, "SGD", &old));
-    f.mock("billing.json", &json!([old]));
-    assert!(
-        !f.command("resize")
-            .arg("--dry-run")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    f.append(&baseline_rows(TENANCY, "SGD", &historical));
+    f.mock("billing.json", &json!(historical));
+    let dry = f.command("resize").arg("--dry-run").output().unwrap();
+    assert!(!dry.status.success());
+    let diagnostic = String::from_utf8_lossy(&dry.stderr);
+    assert!(diagnostic.contains("no valid zero-cost or exactly approved row"));
+    assert!(diagnostic.contains("2 of 2 approved rows matched"));
+    assert!(diagnostic.contains(&historical[0]["timeUsageStarted"].as_str().unwrap()[..10]));
     assert!(updates(&f).is_empty());
     assert!(!f.run("billing").status.success());
     let path = format!("state/monitor/{TENANCY}/billing.json");
@@ -1222,6 +1398,75 @@ fn billing_missing_or_delayed_rows_block_payg_and_notify_once_after_the_grace_pe
             .count(),
         1
     );
+    f.mock(
+        "billing.json",
+        &json!([historical[0], historical[1], zero_row("SGD")]),
+    );
+    assert!(f.run("billing").status.success());
+    let dry = f.command("resize").arg("--dry-run").output().unwrap();
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(updates(&f).is_empty());
+}
+
+#[test]
+fn billing_requires_actual_zero_cost_rows_and_complete_pages() {
+    let f = resize_fixture("resize_success");
+    for (rows, expected) in [
+        (json!([]), "OCI returned no posted cost rows"),
+        (
+            json!([{"currency":"USD","computedAmount":0}]),
+            "outside the requested UTC day boundaries",
+        ),
+        (json!([zero_row("USD")]), "Latest verified posted UTC day"),
+    ] {
+        f.mock("billing.json", &rows);
+        let output = f.run("billing");
+        assert_eq!(output.status.success(), expected.starts_with("Latest"));
+        assert!(format!("{output:?}").contains(expected));
+    }
+
+    let f = resize_fixture("resize_billing_incomplete");
+    let incomplete = f.command("resize").arg("--dry-run").output().unwrap();
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8_lossy(&incomplete.stderr).contains("response is missing the items array")
+    );
+    assert!(
+        f.requests()
+            .iter()
+            .any(|r| r["path"] == "/20200107/usage?page=next")
+    );
+    assert!(updates(&f).is_empty());
+}
+
+#[test]
+fn fresh_zero_cost_does_not_hide_missing_approvals_or_new_sgd_charges() {
+    let f = resize_fixture("resize_success");
+    let old = cost_row(10, "B77777", "historical-resource", 0.001);
+    f.append("BILLING_CURRENCY=SGD\n");
+    f.append(&baseline(TENANCY, "SGD", &old));
+    f.mock("billing.json", &json!([zero_row("SGD")]));
+    let incomplete = f.run("billing");
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8_lossy(&incomplete.stderr)
+            .contains("approved historical rows within the query window are missing or differ")
+    );
+
+    f.mock(
+        "billing.json",
+        &json!([
+            old,
+            zero_row("SGD"),
+            cost_row(1, "B99999", "new-resource", 0.0000001)
+        ]),
+    );
+    let charged = f.command("resize").arg("--dry-run").output().unwrap();
+    assert!(!charged.status.success());
+    assert!(String::from_utf8_lossy(&charged.stderr).contains("SKU B99999"));
+    f.mock("billing.json", &json!([old, zero_row("SGD")]));
+    assert!(!f.run("billing").status.success());
+    assert!(updates(&f).is_empty());
 }
 
 #[test]

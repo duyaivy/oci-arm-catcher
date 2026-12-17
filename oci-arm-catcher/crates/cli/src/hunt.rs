@@ -80,6 +80,7 @@ pub enum Mode {
     Run,
     DryRun,
     Resume,
+    ReviewBillingPolicy,
     Prepare,
     ResolveRejected,
 }

@@ -55,6 +55,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_billing_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
     pub allowance: Option<String>,
     pub attempts: u64,
@@ -90,6 +92,7 @@ impl State {
             billing_usd: None,
             billing_sample: None,
             billing_policy: None,
+            resize_billing_required: None,
             subscription: None,
             allowance: None,
             attempts: 0,
@@ -186,14 +189,7 @@ pub fn operation(base: &Path, id: &str, create: bool) -> Result<PathBuf> {
     if id == "legacy" {
         return Ok(base.join("hunt.json"));
     }
-    ensure!(
-        !id.is_empty()
-            && id.len() <= 64
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "operation ID must contain 1–64 letters, digits, underscores or hyphens"
-    );
+    validate_operation_id(id)?;
     let operations = base.join("operations");
     let dir = operations.join(id);
     if create {
@@ -204,6 +200,18 @@ pub fn operation(base: &Path, id: &str, create: bool) -> Result<PathBuf> {
         check_directory(&dir)?;
     }
     Ok(dir.join("operation.json"))
+}
+
+pub fn validate_operation_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "operation ID must contain 1–64 letters, digits, underscores or hyphens"
+    );
+    Ok(())
 }
 
 fn check_directory(path: &Path) -> Result<bool> {

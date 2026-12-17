@@ -88,6 +88,8 @@ oci-arm-catcher billing
 
 Set `RESIZE_INSTANCE_ID`, `RESIZE_TARGET_OCPUS` and `RESIZE_TARGET_MEMORY_GB` before resize preflight. A live resize uses the same command without `--dry-run`. OCI reboots a running instance for a shape change. The worker verifies the original boot volume, target CPU and RAM, and `RUNNING` state. [OCI instance update](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/instance/update.html)
 
+For multiple targets, put each target's settings in `resize.d/NAME.env` beside the shared env file. Preview with `resize --resize-profile NAME --dry-run`. On systemd, `oci-arm-catcher-resize@NAME.service` uses the same profile and journal. [Named profiles and billing policy review](deploy/README.md#7-manage-operations-and-recover)
+
 Create a new hunt with a new operation ID and display name. Use `--profile` for a named OCI signing profile and `--env-file` for that profile's compartment, attestation, currency and approvals. On one host, keep the same private state directory for workers acting on the same tenancy. Before running an ambiguous operation again, use `resume --operation-id NAME` to recheck OCI. HTTP 429 uses a persisted 15/30/60/120 minute hold, extended by `Retry-After`. An unconfirmed update stays pending for operator review. [Operation recovery and systemd commands](deploy/README.md#7-manage-operations-and-recover)
 
 ## Keeping your instance

@@ -139,12 +139,7 @@ Systemd dùng namespace journal riêng với giới hạn 32 MB, file 8 MB và g
 
 ## 6. VPS2 upgrade and rollback
 
-Use the reviewed feature commit. If it has not been published to an authorized repository, transfer it from the development checkout with a Git bundle. Run this from the committed checkout on the development machine and use the SSH destination you already use for VPS2.
-
-```bash
-git bundle create /tmp/oci-arm-catcher-upgrade.bundle main
-scp /tmp/oci-arm-catcher-upgrade.bundle VPS2:/home/vps2/oci-arm-catcher-upgrade.bundle
-```
+Use the full SHA of the approved GitHub commit after CI has passed. The VPS2 checkout fetches directly from its existing GitHub `origin`.
 
 ### Inspect and build on VPS2
 
@@ -155,15 +150,20 @@ set -euo pipefail
 cd /home/vps2/oci-arm-catcher/oci-arm-catcher
 git status --short
 test -z "$(git status --porcelain)"
-git fetch /home/vps2/oci-arm-catcher-upgrade.bundle main
-git merge-base --is-ancestor HEAD FETCH_HEAD
-git switch --detach FETCH_HEAD
+read -r -p 'Reviewed GitHub commit SHA: ' reviewed_commit
+[[ "$reviewed_commit" =~ ^[0-9a-f]{40}$ ]]
+git fetch origin main
+git merge-base --is-ancestor "$reviewed_commit" FETCH_HEAD
+git merge-base --is-ancestor HEAD "$reviewed_commit"
+git show --stat --oneline "$reviewed_commit"
+git switch --detach "$reviewed_commit"
 git log -1 --oneline
 if [[ ! -f Cargo.toml && -f oci-arm-catcher/Cargo.toml ]]; then cd oci-arm-catcher; fi
 test -f Cargo.toml
 test -f crates/cli/Cargo.toml
 
 sudo /usr/local/bin/oci-arm-catcher --version
+sudo -u oci-arm-catcher /opt/oci-cli/bin/oci --version
 sudo stat -c '%a %U:%G %n' /usr/local/bin/oci-arm-catcher \
   /etc/oci-arm-catcher/catcher.env /etc/oci-arm-catcher/oci.config /var/lib/oci-arm-catcher
 sudo systemctl show -p FragmentPath -p DropInPaths -p ActiveState \
@@ -181,8 +181,8 @@ Review the legacy journal for pending requests before upgrading. The read-only s
 ### Stop, back up and install
 
 ```bash
-sudo systemctl stop oci-arm-catcher-notify.timer
-sudo systemctl stop oci-arm-catcher.service oci-arm-catcher-notify.service
+sudo systemctl stop 'oci-arm-catcher-*.timer'
+sudo systemctl stop oci-arm-catcher.service 'oci-arm-catcher-*.service'
 
 backup="$(sudo mktemp -d /root/oci-arm-catcher-upgrade.XXXXXXXX)"
 printf 'Private rollback backup is %s\n' "$backup"
@@ -191,7 +191,7 @@ sudo cp -a /usr/local/bin/oci-arm-catcher "$backup/binary"
 sudo cp -a /etc/oci-arm-catcher "$backup/config"
 sudo cp -a /var/lib/oci-arm-catcher "$backup/state"
 for unit in oci-arm-catcher.service oci-arm-catcher-notify.service \
-  oci-arm-catcher-notify.timer oci-arm-catcher-resize.service \
+  oci-arm-catcher-notify.timer oci-arm-catcher-resize.service oci-arm-catcher-resize@.service \
   oci-arm-catcher-hunt@.service oci-arm-catcher-billing.service oci-arm-catcher-billing.timer
 do
   if sudo test -e "/etc/systemd/system/$unit"; then
@@ -203,13 +203,18 @@ sudo install -o root -g root -m 0755 target/release/oci-arm-catcher \
   /usr/local/bin/oci-arm-catcher.new
 sudo mv -T /usr/local/bin/oci-arm-catcher.new /usr/local/bin/oci-arm-catcher
 sudo cmp -s target/release/oci-arm-catcher /usr/local/bin/oci-arm-catcher
-sudo install -o root -g root -m 0644 deploy/oci-arm-catcher-{resize,hunt@,billing}.service \
+sudo install -o root -g root -m 0644 deploy/oci-arm-catcher-{resize,resize@,hunt@,billing}.service \
   deploy/oci-arm-catcher-billing.timer /etc/systemd/system/
-sudo systemd-analyze verify /etc/systemd/system/oci-arm-catcher-{resize,hunt@,billing}.service \
+sudo systemd-analyze verify /etc/systemd/system/oci-arm-catcher-{resize,resize@,hunt@,billing}.service \
   /etc/systemd/system/oci-arm-catcher-billing.timer
 sudo systemctl daemon-reload
 sudo cmp -s "$backup/config/catcher.env" /etc/oci-arm-catcher/catcher.env
 sudo cmp -s "$backup/config/oci.config" /etc/oci-arm-catcher/oci.config
+for journal in hunt.json notify.json; do
+  if sudo test -f "$backup/state/$journal"; then
+    sudo cmp -s "$backup/state/$journal" "/var/lib/oci-arm-catcher/$journal"
+  fi
+done
 
 catcher() {
   sudo -u oci-arm-catcher env -u OCI_ARM_CATCHER_ENDPOINT STATE_DIRECTORY=/var/lib/oci-arm-catcher \
@@ -225,40 +230,42 @@ The upgrade reads the existing `hunt.json` and `notify.json` in place. The origi
 
 ### Select and verify the live resize target
 
-Choose the OCID printed by `list-instances` and confirm it in OCI Console. Run the following in the same Bash shell. For an existing resize configuration, use `sudoedit /etc/oci-arm-catcher/catcher.env` to set the same values and omit the append command.
+Choose the OCID printed by `list-instances` and confirm it in OCI Console. Run the following in the same Bash shell. The `vps2-a1` profile keeps the target separate from the existing `catcher.env`. If the profile already exists, review it with `sudoedit /etc/oci-arm-catcher/resize.d/vps2-a1.env`.
 
 ```bash
 read -r -p 'Verified instance OCID: ' resize_instance
 [[ "$resize_instance" =~ ^ocid1\.instance\.[A-Za-z0-9._-]+$ ]]
-sudo -u oci-arm-catcher oci --config-file /etc/oci-arm-catcher/oci.config \
+sudo -u oci-arm-catcher /opt/oci-cli/bin/oci --config-file /etc/oci-arm-catcher/oci.config \
   --region ap-singapore-1 compute instance get --instance-id "$resize_instance" \
   --query 'data.{id:id,compartment:"compartment-id",ad:"availability-domain",shape:shape,state:"lifecycle-state",config:"shape-config"}'
 
-if ! sudo grep -qE '^[[:space:]]*(export[[:space:]]+)?RESIZE_' /etc/oci-arm-catcher/catcher.env; then
-  printf '\nRESIZE_INSTANCE_ID=%s\nRESIZE_TARGET_OCPUS=2\nRESIZE_TARGET_MEMORY_GB=12\nRESIZE_RETRY_INTERVAL=285\nRESIZE_MAX_RUNTIME_SECONDS=2592000\nRESIZE_MAX_ATTEMPTS=9095\n' \
-    "$resize_instance" | sudo tee -a /etc/oci-arm-catcher/catcher.env >/dev/null
-else
-  sudoedit /etc/oci-arm-catcher/catcher.env
+sudo install -d -o root -g oci-arm-catcher -m 0750 /etc/oci-arm-catcher/resize.d
+if ! sudo test -e /etc/oci-arm-catcher/resize.d/vps2-a1.env; then
+  sudo install -o root -g oci-arm-catcher -m 0640 /dev/null /etc/oci-arm-catcher/resize.d/vps2-a1.env
+  printf 'RESIZE_INSTANCE_ID=%s\nRESIZE_TARGET_OCPUS=2\nRESIZE_TARGET_MEMORY_GB=12\nRESIZE_RETRY_INTERVAL=285\nRESIZE_MAX_RUNTIME_SECONDS=2592000\nRESIZE_MAX_ATTEMPTS=9095\n' \
+    "$resize_instance" | sudo tee /etc/oci-arm-catcher/resize.d/vps2-a1.env >/dev/null
 fi
 
-catcher billing
-catcher resize --dry-run
 sudo systemd-run --wait --pipe --collect --unit=oci-arm-catcher-check-notify \
   -p User=oci-arm-catcher -p Group=oci-arm-catcher \
   -p LoadCredential=mcp-token:/etc/oci-arm-catcher/mcp-token \
   /usr/local/bin/oci-arm-catcher --env-file /etc/oci-arm-catcher/catcher.env check-notify
 sudo systemctl enable --now oci-arm-catcher-billing.timer oci-arm-catcher-notify.timer
 sudo systemctl list-timers 'oci-arm-catcher-*'
+catcher billing
+catcher resize --resize-profile vps2-a1 --dry-run
 ```
 
 Read the preview before approving. It must show the verified instance OCID, its actual current state, a 2 OCPU and 12 GB target, the existing 100 GB boot volume, and a successful posted cost check. The resize service can cause an OCI reboot. Schedule the interruption before starting it.
 
+If the original `resize` journal already exists, use its existing configuration and run `catcher resize --dry-run` to review it. Use `catcher status` to confirm which journal you are continuing.
+
 ### After operator approval only
 
 ```bash
-sudo systemctl start oci-arm-catcher-resize.service
-sudo systemctl status oci-arm-catcher-resize.service
-sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher-resize.service -f
+sudo systemctl start oci-arm-catcher-resize@vps2-a1.service
+sudo systemctl status oci-arm-catcher-resize@vps2-a1.service
+sudo journalctl --namespace=oci-arm-catcher -u oci-arm-catcher-resize@vps2-a1.service -f
 ```
 
 ### Roll back the binary and packaged units
@@ -270,10 +277,11 @@ Use the private backup path printed above. Preserve the current journals and not
 catcher status
 sudo systemctl stop oci-arm-catcher-billing.timer oci-arm-catcher-notify.timer
 sudo systemctl stop oci-arm-catcher-resize.service oci-arm-catcher.service \
-  oci-arm-catcher-billing.service oci-arm-catcher-notify.service 'oci-arm-catcher-hunt@*.service'
+  oci-arm-catcher-billing.service oci-arm-catcher-notify.service \
+  'oci-arm-catcher-hunt@*.service' 'oci-arm-catcher-resize@*.service'
 sudo systemctl disable oci-arm-catcher-billing.timer
 sudo mkdir -p "$backup/upgrade-units"
-for unit in oci-arm-catcher-resize.service oci-arm-catcher-hunt@.service \
+for unit in oci-arm-catcher-resize.service oci-arm-catcher-resize@.service oci-arm-catcher-hunt@.service \
   oci-arm-catcher-billing.service oci-arm-catcher-billing.timer
 do
   sudo mv "/etc/systemd/system/$unit" "$backup/upgrade-units/$unit"
@@ -305,6 +313,13 @@ catcher archive --operation-id legacy
 
 A stop ends the local worker. A request already sent to OCI can still finish. The state-directory lock serializes local workers. All mutation workers for the same tenancy on this host must share the state directory. OCI Console, separate hosts, the OCI CLI and other clients can change resources while the worker runs. Pause those changes during a guarded operation.
 
+Put each named resize target in `resize.d/NAME.env` beside the shared env file. Each profile supplies `RESIZE_INSTANCE_ID`, `RESIZE_TARGET_OCPUS` and `RESIZE_TARGET_MEMORY_GB`. It can also set `COMPARTMENT_ID` and the three resize retry limits. The profile name is the journal ID by default. Use letters, digits, hyphens or underscores, up to 64 characters, and give each operation its own ID. The names `legacy` and `resize` are reserved. The existing `oci-arm-catcher-resize.service` continues to use the `RESIZE_*` settings in the shared file and journal ID `resize`. The template uses the shared credentials, billing policy, state directory and Discord delivery.
+
+```bash
+catcher resize --resize-profile vps2-a1 --dry-run
+catcher status --resize-profile vps2-a1
+```
+
 For a different authorized account, choose its own OCI signing profile and a private env file with that account's compartment, subscription and billing policy. For example, use the following preflight.
 
 ```bash
@@ -318,6 +333,10 @@ When sharing state, the notifier processes all queued notices using its configur
 A confirmed capacity rejection can retry within the configured limits. If an OCI response was lost or ambiguous, retain the journal and request metadata. For resize, `catcher resume --operation-id resize` checks live OCI and completes the journal when it verifies the target CPU and RAM, unchanged boot volume and `RUNNING`. If OCI Audit or Support confirms the request was rejected and cannot still execute, `catcher resolve-rejected --operation-id resize` records that review after it verifies the original shape, ETag, boot volume and current guards. That closes the old operation. To try again, choose a new ID. If OCI cannot establish the outcome, leave the request pending. For an uncertain launch the worker can adopt the exact tagged instance. For a launch proven rejected by OCI Audit or Support, use `catcher resolve-rejected --operation-id legacy` (or the named hunt ID) to record the review. This verifies that no instance matches the pending request and retains its request metadata.
 
 Use `catcher billing` to check costs immediately. After reviewing and resolving a confirmed charge, `catcher billing --review` rechecks OCI and can clear the persisted blocking incident. It never edits the baseline. After clearing the incident, use `catcher resume --operation-id NAME` to recheck the operation before restarting it. Keep reviewed baseline approvals exact. Review changes to hunt approvals separately when the existing journal pins a different baseline.
+
+For a resize whose billing policy changed, compare `BILLING_MONITOR_ENABLED`, `BILLING_CURRENCY`, `BILLING_BASELINE` and the current subscription against Cost Analysis and the OCI Console. Reconcile any pending update first. Once the configuration has been reviewed and any account cost hold cleared, run `catcher resume --resize-profile vps2-a1 --review-billing-policy`. For the default journal, use `catcher resume --operation-id resize --review-billing-policy`. The command requires a fresh preflight and records the verified policy without issuing an update.
+
+Cost Analysis can lag by up to 48 hours. The guard reads every Usage API page for 62 completed UTC days, checks the exact configured approvals inside that window, and requires a valid zero-cost or exactly approved row in the last three completed UTC days. Oracle's API documentation does not specify a row for every day or a completeness watermark. An empty recent period, including a response with only the two older SGD approvals, leaves PAYG resize blocked. Compare the UTC dates in the diagnostic with Cost Analysis using daily actual costs grouped by SKU, currency and resource ID. Check the full query range and recent dates again after the posting delay, and contact OCI Support if the API still provides only historical rows. Keep the two existing SGD approvals in place. Completion notices report the last verified sample time, and charges can appear after completion. [OCI Cost Analysis and Usage API](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm#Using_the_API)
 
 The billing timer defaults to every six hours. Use `sudo systemctl edit oci-arm-catcher-billing.timer` to set another interval, for example:
 

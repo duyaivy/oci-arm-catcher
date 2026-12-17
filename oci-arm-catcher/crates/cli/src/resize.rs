@@ -12,12 +12,42 @@ use serde_json::{Value, json};
 use crate::billing::{self, Account, Monitor};
 use crate::guard::{self, CostRisk, PaygAttestation, Usage};
 use crate::hunt::{self, Mode, STOP, log};
-use crate::settings::{EnvFile, pick};
-use crate::state::{self, State, now, sha256_hex};
+use crate::settings::{EnvFile, parse_env, pick};
+use crate::state::{self, State, now, sha256_hex, timestamp};
 use crate::ui::{OciOperation, identifier, safe_error};
 
 const GET: OciOperation = OciOperation("Compute.GetInstance");
 const UPDATE: OciOperation = OciOperation("Compute.UpdateInstance");
+const PROFILE_KEYS: [&str; 6] = [
+    "RESIZE_INSTANCE_ID",
+    "RESIZE_TARGET_OCPUS",
+    "RESIZE_TARGET_MEMORY_GB",
+    "RESIZE_RETRY_INTERVAL",
+    "RESIZE_MAX_RUNTIME_SECONDS",
+    "RESIZE_MAX_ATTEMPTS",
+];
+
+pub fn load_profile(file: &mut EnvFile, shared_path: Option<&Path>, name: &str) -> Result<()> {
+    let path = shared_path
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."))
+        .join("resize.d")
+        .join(format!("{name}.env"));
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let profile = parse_env(&text);
+    ensure!(
+        profile
+            .keys()
+            .all(|key| key == "COMPARTMENT_ID" || PROFILE_KEYS.contains(&key.as_str())),
+        "resize profiles may set only COMPARTMENT_ID and resize target or retry settings"
+    );
+    for key in PROFILE_KEYS {
+        file.remove(key);
+    }
+    file.extend(profile);
+    Ok(())
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Progress {
@@ -249,15 +279,23 @@ pub fn run(client: &Client, file: &EnvFile, mode: Mode, id: &str) -> Result<()> 
         path: &path,
     };
     if mode == Mode::DryRun {
-        return operation.dry_run(&s);
+        return operation.dry_run(&mut s, false);
     }
-    if matches!(mode, Mode::Resume | Mode::ResolveRejected) {
+    if matches!(
+        mode,
+        Mode::Resume | Mode::ResolveRejected | Mode::ReviewBillingPolicy
+    ) {
         ensure!(s.is_resize(), "resize journal does not exist");
         ensure!(now() >= s.next, "wait for the persisted OCI retry hold");
         if mode == Mode::ResolveRejected {
             return operation.confirm_rejection(&mut s);
         }
+        let review = mode == Mode::ReviewBillingPolicy;
         if s.unresolved() {
+            ensure!(
+                !review,
+                "use resume to reconcile the pending UpdateInstance before reviewing the billing policy"
+            );
             operation.reconcile(&mut s, &options.observe(client)?)?;
             ensure!(
                 !s.unresolved(),
@@ -266,10 +304,17 @@ pub fn run(client: &Client, file: &EnvFile, mode: Mode, id: &str) -> Result<()> 
             return Ok(());
         }
         ensure!(
-            s.ended.as_deref() == Some("cost_risk"),
-            "resume requires an unresolved request or cost_risk journal"
+            s.ended.as_deref() == Some("cost_risk") || (review && s.ended.is_none()),
+            "resume requires an unresolved request or cost_risk journal; billing policy review also accepts an open resize"
         );
-        operation.dry_run(&s)?;
+        operation.dry_run(&mut s, review)?;
+        if review {
+            s.notice(
+                "info",
+                "Operator reviewed OCI resize billing policy",
+                "The resize policy was recorded after fresh subscription, billing and quota checks.".into(),
+            );
+        }
         if now() >= operation.deadline(&s) {
             s.resumed_at = Some(now());
         }
@@ -369,7 +414,7 @@ impl Operation<'_> {
         Ok(())
     }
 
-    fn dry_run(&self, s: &State) -> Result<()> {
+    fn dry_run(&self, s: &mut State, review: bool) -> Result<()> {
         ensure!(
             !s.unresolved(),
             "use resume to reconcile the unresolved request before a resize dry-run"
@@ -384,7 +429,8 @@ impl Operation<'_> {
             );
         }
         let mut account = Account::open(self.base, self.client, now())?;
-        let (usage, delta, billing) = self.verify(&mut account, &live, progress.boot_gb)?;
+        let (usage, delta, billing) =
+            self.verify(s, &mut account, &live, progress.boot_gb, review)?;
         state::check_reservations(self.base, self.client, usage)?;
         if live.size != self.options.target {
             ensure!(
@@ -408,23 +454,52 @@ impl Operation<'_> {
 
     fn verify(
         &self,
+        s: &mut State,
         account: &mut Account,
         live: &Live,
         boot_gb: u64,
+        review: bool,
     ) -> Result<(Usage, Usage, String)> {
         account.check()?;
         let t = now();
         let subscription = guard::subscription(self.client, self.options.attestation.as_ref(), t)?;
+        let required = subscription.requires_billing();
+        let monitor = self.options.monitor.as_ref();
+        let fingerprint = monitor.map(|monitor| monitor.fingerprint.as_str());
+        let policy_changed = s
+            .resize_billing_required
+            .is_some_and(|previous| previous != required)
+            || ((s.resize_billing_required.is_some() || s.billing_policy.is_some())
+                && s.billing_policy.as_deref() != fingerprint);
+        let resolving = s.unresolved();
+        ensure!(
+            review || resolving || !policy_changed,
+            CostRisk(
+                "resize billing policy changed; review subscription, BILLING_MONITOR_ENABLED, currency and baseline, then run resume --review-billing-policy for this operation"
+            )
+        );
         let billing = billing::sample(
             self.client,
-            self.options.monitor.as_ref(),
-            subscription.requires_billing(),
+            monitor,
+            required || (monitor.is_some() && (review || s.billing_policy.is_some())),
             t,
         )?;
-        let summary = if let Some(sample) = &billing {
+        if let Some(sample) = &billing {
             account.record(sample, t)?;
-            sample.ensure_clear()?;
-            sample.describe(t)
+        }
+        if !resolving && (billing.is_some() || monitor.is_none()) {
+            s.resize_billing_required = Some(required);
+            s.billing_policy = fingerprint.map(str::to_owned);
+        }
+        let summary = if let Some(sample) = billing {
+            let clear = sample.ensure_clear();
+            let summary = sample.describe(t);
+            if !resolving {
+                s.last_billing = t;
+                s.billing_sample = Some(sample);
+            }
+            clear?;
+            summary
         } else {
             "posted billing unverified".into()
         };
@@ -516,12 +591,17 @@ impl Operation<'_> {
             "OCI Instance Resize Completed"
         };
         let summary = format!(
-            "Previous: {}. Current: {}. Boot volume: {} GB unchanged. Lifecycle: RUNNING. Attempts: {}. Elapsed: {}s. {billing}",
+            "Previous: {}. Current: {}. Boot volume: {} GB unchanged. Lifecycle: RUNNING. Attempts: {}. Elapsed: {}s. {billing} Last verified billing observation: {}. Post-resize charges may appear later.",
             progress.original.describe(),
             self.options.target.describe(),
             boot_gb,
             s.attempts,
-            now().saturating_sub(s.started)
+            now().saturating_sub(s.started),
+            if s.last_billing == 0 {
+                "unavailable".into()
+            } else {
+                timestamp(s.last_billing)
+            }
         );
         log(&summary);
         s.notice("completed", title, summary);
@@ -565,8 +645,9 @@ impl Operation<'_> {
             "instance must still match the preserved pre-update shape and ETag"
         );
         self.verify_boot(progress, &live)?;
+        let boot_gb = progress.boot_gb;
         let mut account = Account::open(self.base, self.client, now())?;
-        self.verify(&mut account, &live, progress.boot_gb)?;
+        self.verify(s, &mut account, &live, boot_gb, false)?;
         let progress = s.resize.as_mut().context("missing resize progress")?;
         progress.reviewed_rejection = progress.pending.take();
         s.reservation = None;
@@ -687,7 +768,8 @@ impl Operation<'_> {
                 }
                 Err(error) => return Err(error),
             };
-            let (usage, delta, summary) = match self.verify(&mut account, &live, boot_gb) {
+            let (usage, delta, summary) = match self.verify(s, &mut account, &live, boot_gb, false)
+            {
                 Ok(verified) => verified,
                 Err(error) if billing::retryable(&error).is_some() => {
                     hunt::read_failed(s, self.path, error, self.options.interval)?;

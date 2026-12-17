@@ -18,7 +18,8 @@ use crate::state::{self, Notice, sha256_hex, timestamp};
 use crate::ui::{OciOperation, identifier, safe_error};
 
 const OPERATION: &str = "UsageApi.RequestSummarizedUsages";
-const WINDOW: &str = "62 completed UTC days; recent usage may still be delayed";
+const WINDOW: &str = "62 completed UTC days, with up to 48 hours of posting delay";
+const FRESH_DAYS: i64 = 3;
 const STALE_SECONDS: u64 = 172800;
 
 pub struct Monitor {
@@ -97,6 +98,8 @@ pub struct Sample {
     currency: String,
     approved_rows: usize,
     charge: Option<Charge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_posted_day: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -130,7 +133,16 @@ impl Sample {
                 self.currency, self.approved_rows
             ),
         };
-        format!("{observation}. Sample taken {} ({WINDOW})", timestamp(time))
+        let latest = self
+            .latest_posted_day
+            .as_deref()
+            .map_or_else(String::new, |day| {
+                format!(" Latest verified posted UTC day {day}.")
+            });
+        format!(
+            "{observation}.{latest} Sample taken {} ({WINDOW})",
+            timestamp(time)
+        )
     }
 }
 
@@ -240,18 +252,25 @@ impl Monitor {
         let mut path = base.to_owned();
         let mut pages = HashSet::new();
         let mut matched = HashSet::new();
-        let mut recent = false;
+        let mut row_count = 0;
+        let mut latest = None;
         let mut invalid = None;
         loop {
             let (result, next): (Value, _) = client
                 .post_with_page("usageapi", &path, &body)
                 .context(OciOperation(OPERATION))?;
             if let Some(items) = result["items"].as_array() {
+                row_count += items.len();
                 for row in items {
                     if row["currency"] != self.currency {
                         let actual = row["currency"].as_str().map(identifier);
                         invalid = Some(match actual {
-                            Some(currency) => format!("unexpected currency {currency}"),
+                            Some(currency) => {
+                                format!(
+                                    "unexpected currency {currency} (expected {})",
+                                    self.currency
+                                )
+                            }
                             None => "response is missing the currency".into(),
                         });
                         continue;
@@ -274,7 +293,9 @@ impl Monitor {
                     });
                     if decimal.digits.is_empty() || decimal.negative || approved {
                         if let Some(day) = day {
-                            recent |= !decimal.negative && day >= end - Duration::days(3);
+                            if !decimal.negative {
+                                latest = latest.max(Some(day));
+                            }
                         } else {
                             invalid = Some(
                                 "response contains a row outside the requested UTC day boundaries"
@@ -286,6 +307,7 @@ impl Monitor {
                     return Ok(Sample {
                         currency: self.currency.clone(),
                         approved_rows: matched.len(),
+                        latest_posted_day: None,
                         charge: Some(Charge {
                             amount: amount.clone(),
                             date: row_utc(row, "timeUsageStarted")
@@ -305,23 +327,48 @@ impl Monitor {
             );
             path = format!("{base}?page={}", query_value(&next));
         }
-        if let Some(reason) = invalid {
-            return Err(
-                anyhow::Error::new(CostRisk("OCI cost data could not be verified")).context(
-                    format!("{OPERATION}: {reason} (expected {})", self.currency),
-                ),
-            );
-        }
+        let earliest_recent = end - Duration::days(FRESH_DAYS);
+        let start_day = start.date().to_string();
+        let expected = self
+            .approved
+            .keys()
+            .filter(|key| key.date >= start_day)
+            .count();
+        let latest_day = latest.map(|day| day.date().to_string());
+        let problem = invalid.or_else(|| {
+            if row_count == 0 {
+                Some("OCI returned no posted cost rows".into())
+            } else if latest.is_none_or(|day| day < earliest_recent) {
+                Some("no valid zero-cost or exactly approved row in the freshness window".into())
+            } else if matched.len() < expected {
+                Some(
+                    "some approved historical rows within the query window are missing or differ"
+                        .into(),
+                )
+            } else {
+                None
+            }
+        });
         ensure!(
-            recent,
-            CostRisk(
-                "UsageApi.RequestSummarizedUsages returned empty, delayed or incomplete posted cost data"
-            )
+            problem.is_none(),
+            anyhow::Error::new(CostRisk("OCI cost data could not be verified")).context(format!(
+                "{OPERATION}: {} (currency {}, {} posted rows across {} pages, {} of {} approved rows matched, latest verified UTC day {}, fresh UTC days {} through {}). Cost Analysis can lag up to 48 hours. Check the same UTC range in OCI Cost Analysis.",
+                problem.as_deref().unwrap_or_default(),
+                self.currency,
+                row_count,
+                pages.len() + 1,
+                matched.len(),
+                expected,
+                latest_day.as_deref().unwrap_or("unavailable"),
+                earliest_recent.date(),
+                end.date().previous_day().context("missing previous UTC day")?,
+            ))
         );
         Ok(Sample {
             currency: self.currency.clone(),
             approved_rows: matched.len(),
             charge: None,
+            latest_posted_day: latest_day,
         })
     }
 }

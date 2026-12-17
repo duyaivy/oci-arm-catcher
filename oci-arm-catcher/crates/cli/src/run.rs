@@ -10,9 +10,29 @@ use crate::settings::{self, EnvFile};
 use crate::{billing, hunt, mcp, resize, state};
 
 pub fn run(args: &Args) -> Result<()> {
-    let (env_path, file) = settings::load_env_file(&args.common)?;
+    let (env_path, mut file) = settings::load_env_file(&args.common)?;
     let common = &args.common;
-    let operation = common.operation_id.as_deref();
+    let resize_profile = common.resize_profile.as_deref();
+    if let Some(name) = resize_profile {
+        state::validate_operation_id(name)?;
+        ensure!(
+            !matches!(name, "legacy" | "resize"),
+            "legacy and resize are reserved journal names"
+        );
+        match &args.command {
+            Some(
+                Command::Resize { .. }
+                | Command::Resume { .. }
+                | Command::ResolveRejected(_)
+                | Command::ListInstances,
+            ) => resize::load_profile(&mut file, env_path.as_deref(), name)?,
+            Some(Command::Status | Command::Archive) => {}
+            _ => {
+                anyhow::bail!("--resize-profile requires a resize or operation management command")
+            }
+        }
+    }
+    let operation = common.operation_id.as_deref().or(resize_profile);
     let hunt_id = operation.unwrap_or("legacy");
     match &args.command {
         None => catch(&args.launch, common, &file, Mode::Run, hunt_id),
@@ -30,14 +50,21 @@ pub fn run(args: &Args) -> Result<()> {
             Mode::DryRun,
             hunt_id,
         ),
-        Some(Command::Resume(launch) | Command::ResolveRejected(launch)) => {
-            let (id, mode) = if matches!(&args.command, Some(Command::ResolveRejected(_))) {
-                (
+        Some(Command::Resume { launch, .. } | Command::ResolveRejected(launch)) => {
+            let (id, mode) = match &args.command {
+                Some(Command::ResolveRejected(_)) => (
                     operation.context("resolve-rejected requires --operation-id")?,
                     Mode::ResolveRejected,
-                )
-            } else {
-                (hunt_id, Mode::Resume)
+                ),
+                Some(Command::Resume {
+                    review_billing_policy: true,
+                    ..
+                }) => (
+                    operation
+                        .context("resume --review-billing-policy requires a resize operation ID")?,
+                    Mode::ReviewBillingPolicy,
+                ),
+                _ => (hunt_id, Mode::Resume),
             };
             let dir = state::directory(&file)?;
             let path = state::operation(&dir, id, false)?;
@@ -46,6 +73,10 @@ pub fn run(args: &Args) -> Result<()> {
             if s.is_resize() {
                 resize::run(&regional_client(common, &file)?, &file, mode, id)
             } else {
+                ensure!(
+                    resize_profile.is_none() && mode != Mode::ReviewBillingPolicy,
+                    "resize profile and billing policy review require a resize journal"
+                );
                 catch(&launch.or(&args.launch), common, &file, mode, id)
             }
         }
@@ -110,6 +141,10 @@ pub fn run(args: &Args) -> Result<()> {
             let path = state::operation(&dir, id, false)?;
             let mut s =
                 state::read::<state::State>(&path)?.context("operation journal does not exist")?;
+            ensure!(
+                resize_profile.is_none() || s.is_resize(),
+                "resize profile requires a resize journal"
+            );
             ensure!(
                 s.version == 1 && s.ended.is_some() && !s.unresolved(),
                 "archive requires a resolved terminal operation"
